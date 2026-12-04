@@ -82,3 +82,81 @@ func TestAttachGatewayAuthenticationRequiresConfiguration(t *testing.T) {
 		t.Fatal("expected missing gateway secret error")
 	}
 }
+
+func TestSelectGatewaySecret(t *testing.T) {
+	if got := selectGatewaySecret("environment-secret", "yaml-secret"); got != "environment-secret" {
+		t.Fatalf("environment secret did not take precedence: %q", got)
+	}
+	if got := selectGatewaySecret("", " yaml-secret "); got != "yaml-secret" {
+		t.Fatalf("YAML secret was not selected: %q", got)
+	}
+}
+
+func TestGatewayAuthHandlerAndHeaderStripping(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv(gatewaySecretEnv, "shared-secret")
+
+	downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/dashboard/workspace/42/usage":
+			if got := r.Header.Get(gatewaySecretHeader); got != "shared-secret" {
+				t.Errorf("gateway secret = %q, want shared-secret", got)
+			}
+			if got := r.Header.Get("X-User-Sub"); got != "verified-sub" {
+				t.Errorf("forwarded sub = %q, want verified-sub", got)
+			}
+			if got := r.Header.Get("X-User-Email"); got != "verified@example.com" {
+				t.Errorf("forwarded email = %q, want verified@example.com", got)
+			}
+			if got := r.Header.Get("X-User-Name"); got != "" {
+				t.Errorf("spoofed name leaked downstream: %q", got)
+			}
+		case "/api/v1/providers":
+			if got := r.Header.Get(gatewaySecretHeader); got != "" {
+				t.Errorf("spoofed gateway secret leaked on unauthenticated route: %q", got)
+			}
+			if got := r.Header.Get("X-User-Sub"); got != "" {
+				t.Errorf("spoofed user sub leaked on unauthenticated route: %q", got)
+			}
+			if got := r.Header.Get("X-User-Email"); got != "" {
+				t.Errorf("spoofed user email leaked on unauthenticated route: %q", got)
+			}
+		default:
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer downstream.Close()
+	t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+	engine := gin.New()
+	forwarder := NewForwarder()
+	engine.GET("/api/v1/dashboard/workspace/:id/usage", func(c *gin.Context) {
+		c.Set("forward_user_email", "verified@example.com")
+		c.Set("forward_user_sub", "verified-sub")
+		c.Next()
+	}, forwarder.GatewayAuthHandler())
+	engine.GET("/api/v1/providers", forwarder.Handler())
+
+	authReq := httptest.NewRequest(http.MethodGet, "/api/v1/dashboard/workspace/42/usage", nil)
+	authReq.Header.Set("Authorization", "Bearer google-id-token")
+	authReq.Header.Set(gatewaySecretHeader, "spoofed-secret")
+	authReq.Header.Set("X-User-Sub", "spoofed-sub")
+	authReq.Header.Set("X-User-Email", "spoofed@example.com")
+	authReq.Header.Set("X-User-Name", "Spoofed Name")
+	authResp := httptest.NewRecorder()
+	engine.ServeHTTP(authResp, authReq)
+	if authResp.Code != http.StatusNoContent {
+		t.Fatalf("authenticated route status = %d, want %d", authResp.Code, http.StatusNoContent)
+	}
+
+	publicReq := httptest.NewRequest(http.MethodGet, "/api/v1/providers", nil)
+	publicReq.Header.Set(gatewaySecretHeader, "spoofed-secret")
+	publicReq.Header.Set("X-User-Sub", "spoofed-sub")
+	publicReq.Header.Set("X-User-Email", "spoofed@example.com")
+	publicResp := httptest.NewRecorder()
+	engine.ServeHTTP(publicResp, publicReq)
+	if publicResp.Code != http.StatusNoContent {
+		t.Fatalf("public route status = %d, want %d", publicResp.Code, http.StatusNoContent)
+	}
+}

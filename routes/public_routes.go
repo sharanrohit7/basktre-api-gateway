@@ -16,6 +16,7 @@ func PublicRoutes(engine *gin.Engine) {
 			models.POST("/stream", fwd.Handler())
 			models.GET("", fwd.Handler())
 			models.POST("/tokens/estimate", fwd.Handler())
+			models.GET("/catalog", fwd.Handler())
 		}
 
 		// Publicly accessible via Google Auth for dashboard integration
@@ -37,23 +38,27 @@ func PublicRoutes(engine *gin.Engine) {
 		workspaces := api.Group("/workspace", middlewares.GoogleAuthMiddleware())
 		{
 			workspaces.POST("", fwd.WorkspaceCreateHandler())
-			workspaces.GET("/user/:user_id", fwd.Handler())
-			workspaces.PUT("/:id", fwd.Handler())
-			workspaces.DELETE("/:id", fwd.Handler())
+			workspaces.GET("/user/:user_id", fwd.GatewayAuthHandler())
+			workspaces.PUT("/:id", fwd.GatewayAuthHandler())
+			workspaces.DELETE("/:id", fwd.GatewayAuthHandler())
 
-			workspaces.POST("/:id/api-key", fwd.Handler())
-			workspaces.GET("/:id/api-key", fwd.Handler())
-			workspaces.PUT("/:id/api-key/:key_id", fwd.Handler())
-			workspaces.DELETE("/:id/api-key/:key_id", fwd.Handler())
+			workspaces.POST("/:id/api-key", fwd.GatewayAuthHandler())
+			workspaces.GET("/:id/api-key", fwd.GatewayAuthHandler())
+			workspaces.PUT("/:id/api-key/:key_id", fwd.GatewayAuthHandler())
+			workspaces.DELETE("/:id/api-key/:key_id", fwd.GatewayAuthHandler())
 
 			workspaces.PUT("/:id/byok/credentials/:provider", fwd.BYOKHandler())
 			workspaces.GET("/:id/byok/credentials", fwd.BYOKHandler())
 			workspaces.DELETE("/:id/byok/credentials/:provider", fwd.BYOKHandler())
+
+			workspaces.GET("/:id/fallbacks", fwd.GatewayAuthHandler())
+			workspaces.PUT("/:id/fallbacks/:primary_model_tag", fwd.GatewayAuthHandler())
+			workspaces.DELETE("/:id/fallbacks/:primary_model_tag", fwd.GatewayAuthHandler())
 		}
 
 		wallet := api.Group("/wallet", middlewares.GoogleAuthMiddleware())
 		{
-			wallet.GET("/:workspace_id", fwd.Handler())
+			wallet.GET("/:workspace_id", fwd.GatewayAuthHandler())
 		}
 
 		waitlist := api.Group("/waitlist")
@@ -63,9 +68,24 @@ func PublicRoutes(engine *gin.Engine) {
 
 		dashboard := api.Group("/dashboard", middlewares.GoogleAuthMiddleware())
 		{
-			dashboard.GET("/workspace/:id/usage", fwd.Handler())
-			dashboard.GET("/workspace/:id/usage/daily", fwd.Handler())
-			dashboard.GET("/workspace/:id/transactions", fwd.Handler())
+			dashboard.GET("/workspace/:id/usage", fwd.GatewayAuthHandler())
+			dashboard.GET("/workspace/:id/usage/daily", fwd.GatewayAuthHandler())
+			dashboard.GET("/workspace/:id/transactions", fwd.GatewayAuthHandler())
 		}
+	}
+
+	// OpenAI / Anthropic compatibility routes — forwarded to the router's
+	// /v1 compatibility layer. Authorization: Bearer <api-key> is passed
+	// through so the downstream router can authenticate the request.
+	v1 := engine.Group("/v1")
+	{
+		// POST /v1/chat/completions — OpenAI Chat Completions (always SSE)
+		v1.POST("/chat/completions", fwd.CompatibilityHandler())
+
+		// GET /v1/models — list models available via the OpenAI-compatible API
+		v1.GET("/models", fwd.CompatibilityHandler())
+
+		// POST /v1/messages — Anthropic Messages API
+		v1.POST("/messages", fwd.CompatibilityHandler())
 	}
 }
