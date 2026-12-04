@@ -15,7 +15,6 @@ func Initialize(engine *gin.Engine) error {
 	engine.Use(middlewares.CORSMiddleware())
 	engine.Use(middlewares.MethodRestrictionMiddleware())
 	engine.Use(middlewares.RateLimitMiddleware())
-	engine.Use(middlewares.CSRFMiddleware())
 	engine.Use(middlewares.RequestLoggerMiddleware())
 	engine.Use(middlewares.ErrorReporterMiddleware())
 
@@ -31,6 +30,5 @@ func Initialize(engine *gin.Engine) error {
 	})
 
 	PublicRoutes(engine)
-	InternalRoutes(engine)
 	return nil
 }

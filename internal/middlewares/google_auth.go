@@ -9,12 +9,6 @@ import (
 	"google.golang.org/api/idtoken"
 )
 
-const (
-	HeaderUserEmail = "X-User-Email"
-	HeaderUserSub   = "X-User-Sub"
-	HeaderUserName  = "X-User-Name"
-)
-
 type googleIdentity struct {
 	email string
 	sub   string

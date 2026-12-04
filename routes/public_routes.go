@@ -32,12 +32,12 @@ func PublicRoutes(engine *gin.Engine) {
 
 		auth := api.Group("/auth", middlewares.GoogleAuthMiddleware())
 		{
-			auth.POST("/google-login", fwd.GoogleLoginHandler())
+			auth.POST("/google-login", fwd.GatewayAuthHandler())
 		}
 
 		workspaces := api.Group("/workspace", middlewares.GoogleAuthMiddleware())
 		{
-			workspaces.POST("", fwd.WorkspaceCreateHandler())
+			workspaces.POST("", fwd.GatewayAuthHandler())
 			workspaces.GET("/user/:user_id", fwd.GatewayAuthHandler())
 			workspaces.PUT("/:id", fwd.GatewayAuthHandler())
 			workspaces.DELETE("/:id", fwd.GatewayAuthHandler())
@@ -47,9 +47,9 @@ func PublicRoutes(engine *gin.Engine) {
 			workspaces.PUT("/:id/api-key/:key_id", fwd.GatewayAuthHandler())
 			workspaces.DELETE("/:id/api-key/:key_id", fwd.GatewayAuthHandler())
 
-			workspaces.PUT("/:id/byok/credentials/:provider", fwd.BYOKHandler())
-			workspaces.GET("/:id/byok/credentials", fwd.BYOKHandler())
-			workspaces.DELETE("/:id/byok/credentials/:provider", fwd.BYOKHandler())
+			workspaces.PUT("/:id/byok/credentials/:provider", fwd.GatewayAuthHandler())
+			workspaces.GET("/:id/byok/credentials", fwd.GatewayAuthHandler())
+			workspaces.DELETE("/:id/byok/credentials/:provider", fwd.GatewayAuthHandler())
 
 			workspaces.GET("/:id/fallbacks", fwd.GatewayAuthHandler())
 			workspaces.PUT("/:id/fallbacks/:primary_model_tag", fwd.GatewayAuthHandler())

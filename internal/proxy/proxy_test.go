@@ -54,7 +54,7 @@ func TestGoogleLoginHandlerForwardsOnlyVerifiedIdentity(t *testing.T) {
 		c.Set("forward_user_sub", "verified-google-subject")
 		c.Set("forward_user_name", "Verified User")
 		c.Next()
-	}, forwarder.GoogleLoginHandler())
+	}, forwarder.GatewayAuthHandler())
 
 	request := httptest.NewRequest(http.MethodPost, "/api/v1/auth/google-login", nil)
 	request.Header.Set("Authorization", "Bearer google-id-token")

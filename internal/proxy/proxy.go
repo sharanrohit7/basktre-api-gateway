@@ -37,21 +37,6 @@ func (f *Forwarder) GatewayAuthHandler() gin.HandlerFunc {
 	return f.handler(true)
 }
 
-func (f *Forwarder) WorkspaceCreateHandler() gin.HandlerFunc {
-	return f.handler(true)
-}
-
-// GoogleLoginHandler forwards only identities verified by GoogleAuthMiddleware
-// and authenticates the gateway itself to the router.
-func (f *Forwarder) GoogleLoginHandler() gin.HandlerFunc {
-	return f.handler(true)
-}
-
-// BYOKHandler authenticates the gateway to the router for sensitive credential operations.
-func (f *Forwarder) BYOKHandler() gin.HandlerFunc {
-	return f.handler(true)
-}
-
 // CompatibilityHandler forwards OpenAI / Anthropic SDK requests to the router's
 // compatibility layer. The downstream router reads the API key from either the
 // native "api-key" header or the standard "Authorization: Bearer <key>" header,
