@@ -15,14 +15,9 @@ func PublicRoutes(engine *gin.Engine) {
 			models.POST("/call", fwd.Handler())
 			models.POST("/stream", fwd.Handler())
 			models.GET("", fwd.Handler())
+			models.GET("/list", fwd.Handler())
 			models.POST("/tokens/estimate", fwd.Handler())
 			models.GET("/catalog", fwd.Handler())
-		}
-
-		// Publicly accessible via Google Auth for dashboard integration
-		dashboardModels := api.Group("/models", middlewares.GoogleAuthMiddleware())
-		{
-			dashboardModels.GET("/list", fwd.Handler())
 		}
 
 		providers := api.Group("/providers")

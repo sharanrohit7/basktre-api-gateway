@@ -1,9 +1,12 @@
 package proxy
 
 import (
+	"bufio"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -158,5 +161,95 @@ func TestGatewayAuthHandlerAndHeaderStripping(t *testing.T) {
 	engine.ServeHTTP(publicResp, publicReq)
 	if publicResp.Code != http.StatusNoContent {
 		t.Fatalf("public route status = %d, want %d", publicResp.Code, http.StatusNoContent)
+	}
+}
+
+func TestProxyFlushesSSEChunksForHandlerAndCompatibilityHandler(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	for _, tc := range []struct {
+		name  string
+		path  string
+		setup func(*gin.Engine, *Forwarder)
+	}{
+		{
+			name: "Handler",
+			path: "/api/v1/models/stream",
+			setup: func(engine *gin.Engine, fwd *Forwarder) {
+				engine.POST("/api/v1/models/stream", fwd.Handler())
+			},
+		},
+		{
+			name: "CompatibilityHandler",
+			path: "/v1/chat/completions",
+			setup: func(engine *gin.Engine, fwd *Forwarder) {
+				engine.POST("/v1/chat/completions", fwd.CompatibilityHandler())
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chunk1Ack := make(chan struct{})
+			downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				flusher, ok := w.(http.Flusher)
+				if !ok {
+					t.Fatal("downstream ResponseWriter does not implement http.Flusher")
+				}
+				w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("data: first\n\n"))
+				flusher.Flush()
+
+				select {
+				case <-chunk1Ack:
+				case <-time.After(3 * time.Second):
+					t.Error("timed out waiting for client to receive first SSE chunk before second chunk")
+					return
+				}
+
+				_, _ = w.Write([]byte("data: second\n\n"))
+				flusher.Flush()
+			}))
+			defer downstream.Close()
+			t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+			engine := gin.New()
+			tc.setup(engine, NewForwarder())
+			gateway := httptest.NewServer(engine)
+			defer gateway.Close()
+
+			resp, err := http.Post(gateway.URL+tc.path, "application/json", strings.NewReader(`{}`))
+			if err != nil {
+				t.Fatalf("POST %s failed: %v", tc.path, err)
+			}
+			defer resp.Body.Close()
+
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusOK)
+			}
+			if got := resp.Header.Get("Content-Type"); !strings.Contains(got, "text/event-stream") {
+				t.Fatalf("Content-Type = %q, want text/event-stream", got)
+			}
+
+			reader := bufio.NewReader(resp.Body)
+			line1, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("failed reading first SSE line: %v", err)
+			}
+			if line1 != "data: first\n" {
+				t.Fatalf("first line = %q, want %q", line1, "data: first\n")
+			}
+			if _, err := reader.ReadString('\n'); err != nil {
+				t.Fatalf("failed reading blank separator after first event: %v", err)
+			}
+			close(chunk1Ack)
+
+			line2, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("failed reading second SSE line: %v", err)
+			}
+			if line2 != "data: second\n" {
+				t.Fatalf("second line = %q, want %q", line2, "data: second\n")
+			}
+		})
 	}
 }

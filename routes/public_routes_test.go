@@ -62,6 +62,7 @@ func TestAPIKeyProtectedRoutesRequireAPIKeyHeader(t *testing.T) {
 		{http.MethodPost, "/api/v1/models/call"},
 		{http.MethodPost, "/api/v1/models/stream"},
 		{http.MethodGet, "/api/v1/models"},
+		{http.MethodGet, "/api/v1/models/list"},
 		{http.MethodPost, "/api/v1/models/tokens/estimate"},
 		{http.MethodGet, "/api/v1/models/catalog"},
 	}
@@ -75,6 +76,40 @@ func TestAPIKeyProtectedRoutesRequireAPIKeyHeader(t *testing.T) {
 				t.Fatalf("status = %d, want %d; body=%s", resp.Code, http.StatusUnauthorized, resp.Body.String())
 			}
 		})
+	}
+}
+
+func TestModelsListRequiresAPIKeyAndRejectsBearerOnlyAuth(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/models/list" {
+			t.Errorf("unexpected path: %s", r.URL.Path)
+		}
+		if got := r.Header.Get("api-key"); got != "bt-test-key" {
+			t.Errorf("api-key = %q, want bt-test-key", got)
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer downstream.Close()
+	t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+	engine := gin.New()
+	PublicRoutes(engine)
+
+	bearerReq := httptest.NewRequest(http.MethodGet, "/api/v1/models/list", nil)
+	bearerReq.Header.Set("Authorization", "Bearer some-google-token")
+	bearerResp := httptest.NewRecorder()
+	engine.ServeHTTP(bearerResp, bearerReq)
+	if bearerResp.Code != http.StatusUnauthorized {
+		t.Fatalf("bearer-only status = %d, want %d; body=%s", bearerResp.Code, http.StatusUnauthorized, bearerResp.Body.String())
+	}
+
+	apiKeyReq := httptest.NewRequest(http.MethodGet, "/api/v1/models/list", nil)
+	apiKeyReq.Header.Set("api-key", "bt-test-key")
+	apiKeyResp := httptest.NewRecorder()
+	engine.ServeHTTP(apiKeyResp, apiKeyReq)
+	if apiKeyResp.Code != http.StatusOK {
+		t.Fatalf("api-key status = %d, want %d; body=%s", apiKeyResp.Code, http.StatusOK, apiKeyResp.Body.String())
 	}
 }
 

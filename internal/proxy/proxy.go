@@ -76,16 +76,7 @@ func (f *Forwarder) CompatibilityHandler() gin.HandlerFunc {
 		}
 		defer resp.Body.Close()
 
-		for k, values := range resp.Header {
-			if isDownstreamCORSHeader(k) {
-				continue
-			}
-			for _, v := range values {
-				c.Writer.Header().Add(k, v)
-			}
-		}
-		c.Status(resp.StatusCode)
-		_, _ = io.Copy(c.Writer, resp.Body)
+		writeDownstreamResponse(c, resp)
 	}
 }
 
@@ -146,16 +137,47 @@ func (f *Forwarder) handler(authenticateGateway bool) gin.HandlerFunc {
 		}
 		defer resp.Body.Close()
 
-		for k, values := range resp.Header {
-			if isDownstreamCORSHeader(k) {
-				continue
+		writeDownstreamResponse(c, resp)
+	}
+}
+
+func writeDownstreamResponse(c *gin.Context, resp *http.Response) {
+	for k, values := range resp.Header {
+		if isDownstreamCORSHeader(k) {
+			continue
+		}
+		for _, v := range values {
+			c.Writer.Header().Add(k, v)
+		}
+	}
+	c.Status(resp.StatusCode)
+	if isEventStream(resp.Header.Get("Content-Type")) {
+		copyStreamingResponse(c.Writer, resp.Body)
+		return
+	}
+	_, _ = io.Copy(c.Writer, resp.Body)
+}
+
+func isEventStream(contentType string) bool {
+	return strings.Contains(strings.ToLower(contentType), "text/event-stream")
+}
+
+func copyStreamingResponse(w http.ResponseWriter, body io.Reader) {
+	flusher, canFlush := w.(http.Flusher)
+	buf := make([]byte, 32*1024)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if _, writeErr := w.Write(buf[:n]); writeErr != nil {
+				return
 			}
-			for _, v := range values {
-				c.Writer.Header().Add(k, v)
+			if canFlush {
+				flusher.Flush()
 			}
 		}
-		c.Status(resp.StatusCode)
-		_, _ = io.Copy(c.Writer, resp.Body)
+		if err != nil {
+			return
+		}
 	}
 }
 
