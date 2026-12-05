@@ -18,6 +18,7 @@ func TestGoogleProtectedRoutesRequireBearerToken(t *testing.T) {
 		path   string
 	}{
 		{http.MethodPost, "/api/v1/auth/google-login"},
+		{http.MethodGet, "/api/v1/models/by-providers"},
 		{http.MethodPost, "/api/v1/workspace"},
 		{http.MethodGet, "/api/v1/workspace/user/1"},
 		{http.MethodPut, "/api/v1/workspace/1"},

@@ -20,6 +20,11 @@ func PublicRoutes(engine *gin.Engine) {
 			models.GET("/catalog", fwd.Handler())
 		}
 
+		dashboardModels := api.Group("/models", middlewares.GoogleAuthMiddleware())
+		{
+			dashboardModels.GET("/by-providers", fwd.GatewayAuthHandler())
+		}
+
 		providers := api.Group("/providers")
 		{
 			providers.GET("", fwd.Handler())
