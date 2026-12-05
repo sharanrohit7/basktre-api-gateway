@@ -47,9 +47,16 @@ func PublicRoutes(engine *gin.Engine) {
 			workspaces.PUT("/:id/api-key/:key_id", fwd.GatewayAuthHandler())
 			workspaces.DELETE("/:id/api-key/:key_id", fwd.GatewayAuthHandler())
 
-			workspaces.PUT("/:id/byok/credentials/:provider", fwd.GatewayAuthHandler())
+			workspaces.POST("/:id/byok/credentials/:provider", fwd.GatewayAuthHandler())
 			workspaces.GET("/:id/byok/credentials", fwd.GatewayAuthHandler())
+			workspaces.PUT("/:id/byok/credentials/:provider/order", fwd.GatewayAuthHandler())
+			workspaces.DELETE("/:id/byok/credentials/:provider/:credential_id", fwd.GatewayAuthHandler())
+			// Deprecated provider-wide BYOK routes (router sends Sunset 2027-03-31).
+			workspaces.PUT("/:id/byok/credentials/:provider", fwd.GatewayAuthHandler())
 			workspaces.DELETE("/:id/byok/credentials/:provider", fwd.GatewayAuthHandler())
+
+			workspaces.GET("/:id/models", fwd.GatewayAuthHandler())
+			workspaces.GET("/:id/navigation", fwd.GatewayAuthHandler())
 
 			workspaces.GET("/:id/fallbacks", fwd.GatewayAuthHandler())
 			workspaces.PUT("/:id/fallbacks/:primary_model_tag", fwd.GatewayAuthHandler())
@@ -70,6 +77,7 @@ func PublicRoutes(engine *gin.Engine) {
 		{
 			dashboard.GET("/workspace/:id/usage", fwd.GatewayAuthHandler())
 			dashboard.GET("/workspace/:id/usage/daily", fwd.GatewayAuthHandler())
+			dashboard.GET("/workspace/:id/usage/by-key", fwd.GatewayAuthHandler())
 			dashboard.GET("/workspace/:id/transactions", fwd.GatewayAuthHandler())
 		}
 	}

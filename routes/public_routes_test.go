@@ -30,12 +30,18 @@ func TestGoogleProtectedRoutesRequireBearerToken(t *testing.T) {
 		{http.MethodPut, "/api/v1/workspace/1/byok/credentials/openai"},
 		{http.MethodGet, "/api/v1/workspace/1/byok/credentials"},
 		{http.MethodDelete, "/api/v1/workspace/1/byok/credentials/openai"},
+		{http.MethodPost, "/api/v1/workspace/1/byok/credentials/openai"},
+		{http.MethodPut, "/api/v1/workspace/1/byok/credentials/openai/order"},
+		{http.MethodDelete, "/api/v1/workspace/1/byok/credentials/openai/7"},
+		{http.MethodGet, "/api/v1/workspace/1/models"},
+		{http.MethodGet, "/api/v1/workspace/1/navigation"},
 		{http.MethodGet, "/api/v1/workspace/1/fallbacks"},
 		{http.MethodPut, "/api/v1/workspace/1/fallbacks/gpt-5"},
 		{http.MethodDelete, "/api/v1/workspace/1/fallbacks/gpt-5"},
 		{http.MethodGet, "/api/v1/wallet/1"},
 		{http.MethodGet, "/api/v1/dashboard/workspace/1/usage"},
 		{http.MethodGet, "/api/v1/dashboard/workspace/1/usage/daily"},
+		{http.MethodGet, "/api/v1/dashboard/workspace/1/usage/by-key"},
 		{http.MethodGet, "/api/v1/dashboard/workspace/1/transactions"},
 	}
 
