@@ -1,6 +1,7 @@
 package middlewares
 
 import (
+	"os"
 	"strings"
 
 	brconfig "github.com/basktre/api-gateway/pkg/config"
@@ -25,7 +26,7 @@ func GoogleAuthMiddleware() gin.HandlerFunc {
 			return
 		}
 
-		clientID := brconfig.GetStringDefault("google.clientID", brconfig.GetString("GOOGLE_CLIENT_ID"))
+		clientID := resolveGoogleClientID()
 		if clientID == "" {
 			brerr.RespondError(c, brerr.New(brerr.ErrInternalServer, "gateway is not configured with GOOGLE_CLIENT_ID"))
 			c.Abort()
@@ -76,4 +77,15 @@ func identityFromGooglePayload(payload *idtoken.Payload) (googleIdentity, brerr.
 	}
 
 	return googleIdentity{email: email, sub: sub, name: name}, brerr.AppError{}
+}
+
+func resolveGoogleClientID() string {
+	return selectGoogleClientID(os.Getenv("GOOGLE_CLIENT_ID"), brconfig.GetString("google.clientID"))
+}
+
+func selectGoogleClientID(envValue, configValue string) string {
+	if clientID := strings.TrimSpace(envValue); clientID != "" {
+		return clientID
+	}
+	return strings.TrimSpace(configValue)
 }
