@@ -12,12 +12,30 @@ import (
 
 type responseWriter struct {
 	gin.ResponseWriter
-	body *bytes.Buffer
+	body     *bytes.Buffer
+	skipBody bool
 }
 
-func (w responseWriter) Write(b []byte) (int, error) {
-	w.body.Write(b)
+func (w *responseWriter) Write(b []byte) (int, error) {
+	if !w.skipBody {
+		if isEventStreamContentType(w.Header().Get("Content-Type")) {
+			w.skipBody = true
+			w.body.Reset()
+		} else {
+			w.body.Write(b)
+		}
+	}
 	return w.ResponseWriter.Write(b)
+}
+
+func isStreamingPath(path string) bool {
+	return strings.HasSuffix(path, "/models/stream") ||
+		strings.HasSuffix(path, "/v1/chat/completions") ||
+		strings.HasSuffix(path, "/v1/messages")
+}
+
+func isEventStreamContentType(contentType string) bool {
+	return strings.Contains(strings.ToLower(contentType), "text/event-stream")
 }
 
 func RequestLoggerMiddleware() gin.HandlerFunc {
@@ -41,14 +59,17 @@ func RequestLoggerMiddleware() gin.HandlerFunc {
 			logger.InfofWithContext(ctx, "[API Request Payload] %s", string(requestBody))
 		}
 
-		w := &responseWriter{body: bytes.NewBufferString(""), ResponseWriter: c.Writer}
-		c.Writer = w
+		var w *responseWriter
+		if !isStreamingPath(c.Request.URL.Path) {
+			w = &responseWriter{body: bytes.NewBufferString(""), ResponseWriter: c.Writer}
+			c.Writer = w
+		}
 
 		c.Next()
 
 		latency := time.Since(start)
 		logger.InfofWithContext(ctx, "[API Completed] Status: %d | Latency: %v", c.Writer.Status(), latency)
-		if w.body.Len() > 0 {
+		if w != nil && !w.skipBody && !isEventStreamContentType(c.Writer.Header().Get("Content-Type")) && w.body.Len() > 0 {
 			logger.InfofWithContext(ctx, "[API Response Payload] %s", w.body.String())
 		}
 	}

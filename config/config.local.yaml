@@ -2,6 +2,8 @@ server:
   port: ":3000"
   environment: "local"
   security:
+    # Must match the router value. Prefer GATEWAY_INTERNAL_SECRET in production.
+    gateway_internal_secret: ""
     rateLimit:
       qps: 100
     cors:
@@ -12,11 +14,6 @@ server:
         - "http://127.0.0.1:8080"
         - "http://localhost:8081"
         - "http://127.0.0.1:8081"
-    csrf:
-      enabled: false
-
-service:
-  name: "api-gateway"
 
 log:
   level: "debug"
@@ -31,7 +28,6 @@ newrelic:
 notification:
   slack:
     webhookURL: ""
-    errorChannelID: ""
 
 google:
   clientID: ""
