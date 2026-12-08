@@ -34,6 +34,18 @@ func isStreamingPath(path string) bool {
 		strings.HasSuffix(path, "/v1/messages")
 }
 
+// isSensitivePayloadPath reports paths whose request and response payloads
+// must never be logged: billing carries phone numbers, GSTINs and checkout
+// session ids, and webhooks carry payment provider payloads. The body is not
+// read or buffered at all on these paths, so it reaches the router untouched.
+func isSensitivePayloadPath(path string) bool {
+	return strings.HasPrefix(path, "/api/v1/billing/") ||
+		strings.HasPrefix(path, "/api/v1/webhooks/")
+}
+
+// logInfof is a variable so tests can capture what the logger writes.
+var logInfof = logger.InfofWithContext
+
 func isEventStreamContentType(contentType string) bool {
 	return strings.Contains(strings.ToLower(contentType), "text/event-stream")
 }
@@ -48,19 +60,21 @@ func RequestLoggerMiddleware() gin.HandlerFunc {
 			path = path + "?" + raw
 		}
 
+		sensitive := isSensitivePayloadPath(c.Request.URL.Path)
+
 		var requestBody []byte
-		if c.Request.Body != nil {
+		if c.Request.Body != nil && !sensitive {
 			requestBody, _ = io.ReadAll(c.Request.Body)
 			c.Request.Body = io.NopCloser(bytes.NewBuffer(requestBody))
 		}
 
-		logger.InfofWithContext(ctx, "[API Incoming] %s %s", c.Request.Method, path)
+		logInfof(ctx, "[API Incoming] %s %s", c.Request.Method, path)
 		if len(requestBody) > 0 && !strings.Contains(c.Request.URL.Path, "/byok/credentials/") {
-			logger.InfofWithContext(ctx, "[API Request Payload] %s", string(requestBody))
+			logInfof(ctx, "[API Request Payload] %s", string(requestBody))
 		}
 
 		var w *responseWriter
-		if !isStreamingPath(c.Request.URL.Path) {
+		if !isStreamingPath(c.Request.URL.Path) && !sensitive {
 			w = &responseWriter{body: bytes.NewBufferString(""), ResponseWriter: c.Writer}
 			c.Writer = w
 		}
@@ -68,9 +82,9 @@ func RequestLoggerMiddleware() gin.HandlerFunc {
 		c.Next()
 
 		latency := time.Since(start)
-		logger.InfofWithContext(ctx, "[API Completed] Status: %d | Latency: %v", c.Writer.Status(), latency)
+		logInfof(ctx, "[API Completed] Status: %d | Latency: %v", c.Writer.Status(), latency)
 		if w != nil && !w.skipBody && !isEventStreamContentType(c.Writer.Header().Get("Content-Type")) && w.body.Len() > 0 {
-			logger.InfofWithContext(ctx, "[API Response Payload] %s", w.body.String())
+			logInfof(ctx, "[API Response Payload] %s", w.body.String())
 		}
 	}
 }
