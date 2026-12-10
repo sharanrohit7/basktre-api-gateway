@@ -258,3 +258,42 @@ func TestBillingQuoteForwardsQueryString(t *testing.T) {
 		t.Fatalf("status = %d, want %d; body=%s", resp.Code, http.StatusOK, resp.Body.String())
 	}
 }
+
+// With the allowlist on, only Cashfree's IPs (as nginx reports them) reach
+// the router; anyone else gets 403 at the gateway.
+func TestCashfreeWebhookIPAllowlist(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv("SERVER_SECURITY_WEBHOOKS_CASHFREE_IP_ALLOWLIST_ENABLED", "true")
+	t.Setenv("CASHFREE_WEBHOOK_ALLOWED_IPS", "52.66.101.190,3.109.102.144")
+
+	calls := 0
+	downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer downstream.Close()
+	t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+	engine := gin.New()
+	PublicRoutes(engine)
+
+	send := func(remoteAddr, realIP string) int {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/cashfree", strings.NewReader(`{}`))
+		req.RemoteAddr = remoteAddr
+		if realIP != "" {
+			req.Header.Set("X-Real-IP", realIP)
+		}
+		resp := httptest.NewRecorder()
+		engine.ServeHTTP(resp, req)
+		return resp.Code
+	}
+	if code := send("127.0.0.1:40000", "3.109.102.144"); code != http.StatusOK || calls != 1 {
+		t.Fatalf("Cashfree IP via nginx: status %d, calls %d", code, calls)
+	}
+	if code := send("127.0.0.1:40000", "203.0.113.9"); code != http.StatusForbidden || calls != 1 {
+		t.Fatalf("other IP via nginx: status %d, calls %d", code, calls)
+	}
+	if code := send("203.0.113.9:40000", "52.66.101.190"); code != http.StatusForbidden || calls != 1 {
+		t.Fatalf("spoofed X-Real-IP from a direct caller: status %d, calls %d", code, calls)
+	}
+}

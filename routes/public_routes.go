@@ -86,9 +86,10 @@ func PublicRoutes(engine *gin.Engine) {
 		// the provider's HMAC signature over the raw body, so the body and the
 		// x-webhook-* / x-idempotency-key headers are passed through untouched
 		// and the router's status is returned as is (Cashfree retries non-2xx).
+		// Only Cashfree's published IPs reach it (server.security.webhooks.cashfree).
 		webhooks := api.Group("/webhooks")
 		{
-			webhooks.POST("/cashfree", fwd.Handler())
+			webhooks.POST("/cashfree", middlewares.CashfreeWebhookIPAllowlistMiddleware(), fwd.Handler())
 		}
 
 		dashboard := api.Group("/dashboard", middlewares.GoogleAuthMiddleware())
