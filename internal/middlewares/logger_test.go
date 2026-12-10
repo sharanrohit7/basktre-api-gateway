@@ -1,8 +1,12 @@
 package middlewares
 
 import (
+	"context"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -106,5 +110,110 @@ func TestRequestLoggerMiddlewareBuffersNormalJSONResponses(t *testing.T) {
 	}
 	if got := capturedWriter.body.String(); got != `{"ok":true}` {
 		t.Fatalf("buffered body = %q, want %q", got, `{"ok":true}`)
+	}
+}
+
+func captureLoggerLines(t *testing.T) *[]string {
+	t.Helper()
+	var lines []string
+	original := logInfof
+	logInfof = func(_ context.Context, format string, args ...interface{}) {
+		lines = append(lines, fmt.Sprintf(format, args...))
+	}
+	t.Cleanup(func() { logInfof = original })
+	return &lines
+}
+
+func TestRequestLoggerMiddlewareSkipsPayloadsOnSensitivePaths(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const requestBody = `{"customer_phone":"9999999999","gstin":"29ABCDE1234F1Z5","order_amount":170.00}`
+	const responseBody = `{"payment_session_id":"session_secret_abc"}`
+
+	for _, path := range []string{
+		"/api/v1/billing/1/topups",
+		"/api/v1/webhooks/cashfree",
+	} {
+		t.Run(path, func(t *testing.T) {
+			lines := captureLoggerLines(t)
+			engine := gin.New()
+			engine.Use(RequestLoggerMiddleware())
+
+			var received string
+			var wrapped bool
+			engine.POST(path, func(c *gin.Context) {
+				_, wrapped = c.Writer.(*responseWriter)
+				b, _ := io.ReadAll(c.Request.Body)
+				received = string(b)
+				c.Data(http.StatusOK, "application/json", []byte(responseBody))
+			})
+
+			req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(requestBody))
+			resp := httptest.NewRecorder()
+			engine.ServeHTTP(resp, req)
+
+			if received != requestBody {
+				t.Fatalf("handler body = %q, want exactly %q", received, requestBody)
+			}
+			if wrapped {
+				t.Fatal("expected sensitive path not to buffer the response")
+			}
+			if got := resp.Body.String(); got != responseBody {
+				t.Fatalf("response body = %q, want %q", got, responseBody)
+			}
+
+			var sawIncoming, sawCompleted bool
+			for _, line := range *lines {
+				if strings.Contains(line, "Payload") || strings.Contains(line, "9999999999") || strings.Contains(line, "session_secret_abc") {
+					t.Fatalf("payload logged on sensitive path: %q", line)
+				}
+				sawIncoming = sawIncoming || strings.HasPrefix(line, "[API Incoming]")
+				sawCompleted = sawCompleted || strings.HasPrefix(line, "[API Completed]")
+			}
+			if !sawIncoming || !sawCompleted {
+				t.Fatalf("expected incoming and completed lines, got %q", *lines)
+			}
+		})
+	}
+}
+
+func TestRequestLoggerMiddlewareLogsPayloadsAndRestoresBodyElsewhere(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	lines := captureLoggerLines(t)
+
+	const requestBody = `{"email":"a@example.com",  "amount": 170.00}` + "\n"
+	engine := gin.New()
+	engine.Use(RequestLoggerMiddleware())
+	var received string
+	engine.POST("/api/v1/waitlist", func(c *gin.Context) {
+		b, _ := io.ReadAll(c.Request.Body)
+		received = string(b)
+		c.Data(http.StatusOK, "application/json", []byte(`{"ok":true}`))
+	})
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/waitlist", strings.NewReader(requestBody))
+	engine.ServeHTTP(httptest.NewRecorder(), req)
+
+	if received != requestBody {
+		t.Fatalf("handler body = %q, want exactly %q", received, requestBody)
+	}
+	joined := strings.Join(*lines, "\n")
+	if !strings.Contains(joined, "[API Request Payload] "+requestBody) || !strings.Contains(joined, `[API Response Payload] {"ok":true}`) {
+		t.Fatalf("expected request and response payload lines, got %q", *lines)
+	}
+}
+
+func TestIsSensitivePayloadPath(t *testing.T) {
+	for path, want := range map[string]bool{
+		"/api/v1/billing/1/fx-rate":               true,
+		"/api/v1/billing/1/topups/order_1":        true,
+		"/api/v1/webhooks/cashfree":               true,
+		"/api/v1/wallet/1":                        false,
+		"/api/v1/billing":                         false,
+		"/api/v1/dashboard/workspace/1/billing/x": false,
+	} {
+		if got := isSensitivePayloadPath(path); got != want {
+			t.Errorf("isSensitivePayloadPath(%q) = %v, want %v", path, got, want)
+		}
 	}
 }
