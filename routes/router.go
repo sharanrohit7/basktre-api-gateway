@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"github.com/basktre/api-gateway/internal/middlewares"
+	"github.com/basktre/api-gateway/pkg/config"
 	"github.com/basktre/api-gateway/pkg/newrelic"
 	"github.com/gin-gonic/gin"
 	nrgin "github.com/newrelic/go-agent/v3/integrations/nrgin"
@@ -15,7 +16,8 @@ func Initialize(engine *gin.Engine) error {
 	engine.Use(middlewares.CORSMiddleware())
 	engine.Use(middlewares.MethodRestrictionMiddleware())
 	engine.Use(middlewares.RateLimitMiddleware())
-	engine.Use(middlewares.RequestLoggerMiddleware())
+	engine.Use(middlewares.BodyLimitMiddleware(int64(config.GetIntDefault("server.max_body_bytes", middlewares.DefaultMaxBodyBytes))))
+	engine.Use(middlewares.RequestLoggerMiddleware(config.GetBool("log.payloads")))
 	engine.Use(middlewares.ErrorReporterMiddleware())
 
 	if newrelic.IsEnabled() {

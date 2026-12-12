@@ -22,7 +22,7 @@ func TestRequestLoggerMiddlewareSkipsBufferingOnStreamingPaths(t *testing.T) {
 	} {
 		t.Run(path, func(t *testing.T) {
 			engine := gin.New()
-			engine.Use(RequestLoggerMiddleware())
+			engine.Use(RequestLoggerMiddleware(true))
 
 			var wrapped bool
 			var implementsFlusher bool
@@ -54,7 +54,7 @@ func TestRequestLoggerMiddlewareSkipsBufferingOnStreamingPaths(t *testing.T) {
 func TestRequestLoggerMiddlewareSkipsBufferingForEventStreamContentType(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
-	engine.Use(RequestLoggerMiddleware())
+	engine.Use(RequestLoggerMiddleware(true))
 
 	var capturedWriter *responseWriter
 	engine.GET("/api/v1/events", func(c *gin.Context) {
@@ -90,7 +90,7 @@ func TestRequestLoggerMiddlewareSkipsBufferingForEventStreamContentType(t *testi
 func TestRequestLoggerMiddlewareBuffersNormalJSONResponses(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	engine := gin.New()
-	engine.Use(RequestLoggerMiddleware())
+	engine.Use(RequestLoggerMiddleware(true))
 
 	var capturedWriter *responseWriter
 	engine.GET("/api/v1/providers", func(c *gin.Context) {
@@ -133,11 +133,12 @@ func TestRequestLoggerMiddlewareSkipsPayloadsOnSensitivePaths(t *testing.T) {
 	for _, path := range []string{
 		"/api/v1/billing/1/topups",
 		"/api/v1/webhooks/cashfree",
+		"/api/v1/workspace/1/byok/credentials/openai",
 	} {
 		t.Run(path, func(t *testing.T) {
 			lines := captureLoggerLines(t)
 			engine := gin.New()
-			engine.Use(RequestLoggerMiddleware())
+			engine.Use(RequestLoggerMiddleware(true))
 
 			var received string
 			var wrapped bool
@@ -183,7 +184,7 @@ func TestRequestLoggerMiddlewareLogsPayloadsAndRestoresBodyElsewhere(t *testing.
 
 	const requestBody = `{"email":"a@example.com",  "amount": 170.00}` + "\n"
 	engine := gin.New()
-	engine.Use(RequestLoggerMiddleware())
+	engine.Use(RequestLoggerMiddleware(true))
 	var received string
 	engine.POST("/api/v1/waitlist", func(c *gin.Context) {
 		b, _ := io.ReadAll(c.Request.Body)
@@ -215,5 +216,27 @@ func TestIsSensitivePayloadPath(t *testing.T) {
 		if got := isSensitivePayloadPath(path); got != want {
 			t.Errorf("isSensitivePayloadPath(%q) = %v, want %v", path, got, want)
 		}
+	}
+}
+
+// Off is the default: nothing from a body reaches the logs, and the body is
+// not read or buffered before the handler.
+func TestRequestLoggerMiddlewareOmitsPayloadsByDefault(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	lines := captureLoggerLines(t)
+	body := strings.NewReader("secret prompt")
+	engine := gin.New()
+	engine.Use(RequestLoggerMiddleware(false))
+	engine.POST("/api/v1/models/call", func(c *gin.Context) {
+		if _, wrapped := c.Writer.(*responseWriter); wrapped || body.Len() != 13 {
+			t.Errorf("wrapped=%v unread=%d, want the body and writer untouched", wrapped, body.Len())
+		}
+		c.String(http.StatusOK, "secret answer")
+	})
+	engine.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, "/api/v1/models/call", body))
+
+	joined := strings.Join(*lines, "\n")
+	if strings.Contains(joined, "secret") || !strings.Contains(joined, "Request: 13 bytes") || !strings.Contains(joined, "Response: 13 bytes") {
+		t.Fatalf("lines = %q", *lines)
 	}
 }
