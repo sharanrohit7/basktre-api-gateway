@@ -11,7 +11,7 @@ import (
 )
 
 func Initialize(engine *gin.Engine) error {
-	engine.Use(gin.Recovery())
+	engine.Use(middlewares.RecoveryMiddleware())
 	engine.Use(middlewares.RequestIDMiddleware())
 	engine.Use(middlewares.CORSMiddleware())
 	engine.Use(middlewares.MethodRestrictionMiddleware())

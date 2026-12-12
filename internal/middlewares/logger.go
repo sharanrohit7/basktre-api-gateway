@@ -35,15 +35,24 @@ func isStreamingPath(path string) bool {
 		strings.HasSuffix(path, "/v1/messages")
 }
 
-// isSensitivePayloadPath reports paths whose request and response payloads
-// must never be logged, even with log.payloads on: BYOK routes carry provider
-// API keys, billing carries phone numbers, GSTINs and checkout
-// session ids, and webhooks carry payment provider payloads. The body is not
-// read or buffered at all on these paths, so it reaches the router untouched.
-func isSensitivePayloadPath(path string) bool {
-	return strings.Contains(path, "/byok/credentials/") ||
-		strings.HasPrefix(path, "/api/v1/billing/") ||
-		strings.HasPrefix(path, "/api/v1/webhooks/")
+// IsSensitiveRoute reports routes whose request and response payloads must
+// never be logged, even with log.payloads on: api-key and BYOK routes carry
+// keys, auth carries identities, billing carries phone numbers, GSTINs and
+// checkout session ids, and webhooks carry payment provider payloads. The body
+// is not read or buffered at all there, so it reaches the router untouched.
+// It takes the matched route (c.FullPath()), not the raw path, so encoding,
+// case or a trailing slash cannot get around it. No matched route (a 404)
+// counts as sensitive, because a mistyped URL can still carry a key.
+func IsSensitiveRoute(route string) bool {
+	if route == "" {
+		return true
+	}
+	for _, part := range []string{"/internal", "/auth", "/api-key", "api_key", "/byok", "/billing", "/webhooks"} {
+		if strings.Contains(route, part) {
+			return true
+		}
+	}
+	return false
 }
 
 // logInfof is a variable so tests can capture what the logger writes.
@@ -54,20 +63,16 @@ func isEventStreamContentType(contentType string) bool {
 }
 
 // RequestLoggerMiddleware logs the method, path, status, latency and sizes of
-// every request. Bodies hold prompts and personal data, so they are logged
-// only when logPayloads (log.payloads) is set, which is meant for local
-// debugging. Otherwise they are neither read nor buffered here.
+// every request. The query string is left out because it can hold keys. Bodies
+// hold prompts and personal data, so they are logged only when logPayloads
+// (log.payloads) is set, which is meant for local debugging. Otherwise they are
+// neither read nor buffered here.
 func RequestLoggerMiddleware(logPayloads bool) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		start := time.Now()
 		ctx := c.Request.Context()
-		path := c.Request.URL.Path
-		raw := c.Request.URL.RawQuery
-		if raw != "" {
-			path = path + "?" + raw
-		}
 
-		withPayloads := logPayloads && !isSensitivePayloadPath(c.Request.URL.Path)
+		withPayloads := logPayloads && !IsSensitiveRoute(c.FullPath())
 
 		var requestBody []byte
 		if withPayloads && c.Request.Body != nil && c.Request.Body != http.NoBody {
@@ -87,7 +92,7 @@ func RequestLoggerMiddleware(logPayloads bool) gin.HandlerFunc {
 			}
 		}
 
-		logInfof(ctx, "[API Incoming] %s %s | Request: %d bytes", c.Request.Method, path, c.Request.ContentLength) // -1: chunked, size unknown
+		logInfof(ctx, "[API Incoming] %s %s | Request: %d bytes", c.Request.Method, c.Request.URL.Path, c.Request.ContentLength) // -1: chunked, size unknown
 		if len(requestBody) > 0 {
 			logInfof(ctx, "[API Request Payload] %s", string(requestBody))
 		}

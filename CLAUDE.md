@@ -60,7 +60,7 @@ SSE responses must reach the client unbuffered:
 - `RequestLoggerMiddleware` does not wrap the writer for streaming paths (`/models/stream`, `/v1/chat/completions`, `/v1/messages`) and stops buffering if it sees an event-stream content type. If you add a new streaming route, add it to `isStreamingPath`.
 - Downstream `Access-Control-*` headers are dropped; the gateway's CORS middleware is the only source.
 
-The request logger logs only method, path, status, latency and sizes. `log.payloads: true` (default false, local debugging only) adds full request and response bodies, except under `/byok/credentials/` (provider secrets), `/api/v1/billing/` and `/api/v1/webhooks/` (`isSensitivePayloadPath`: phone numbers, GSTINs, checkout session ids; those bodies are not read or buffered at all). Keep similar exclusions for any new route that carries credentials or personal data.
+The request logger logs only method, path (without the query string), status, latency and sizes. `log.payloads: true` (default false, local debugging only) adds full request and response bodies, except on unmatched (404) requests and on the api-key, BYOK, auth, billing and webhook routes (`IsSensitiveRoute`: keys, identities, phone numbers, GSTINs, checkout session ids; those bodies are not read or buffered at all). Every new route must be classified: `TestPayloadLoggingIsClassifiedForEveryRoute` fails until it is either excluded there or listed as loggable. `RecoveryMiddleware` replaces `gin.Recovery`, which can log the `api-key` header.
 
 ## Errors
 
