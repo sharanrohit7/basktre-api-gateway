@@ -5,7 +5,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -13,30 +12,45 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// captureLogs sends the real logger and gin's own log to a file and returns a
-// function that reads it.
+// logFile receives the logs of the whole test process: the logger can be set
+// up only once, so repeated runs (-count) share it.
+var logFile *os.File
+
+func TestMain(m *testing.M) {
+	f, err := os.CreateTemp("", "gateway-log")
+	if err != nil {
+		panic(err)
+	}
+	stderr := os.Stderr
+	os.Stderr = f // the logger opens os.Stderr once, here
+	err = logger.Initialize("debug", "json")
+	os.Stderr = stderr
+	if err != nil {
+		panic(err)
+	}
+	logFile = f
+	code := m.Run()
+	_ = f.Close()
+	_ = os.Remove(f.Name())
+	os.Exit(code)
+}
+
+// captureLogs also sends gin's own log to logFile, and returns a function that
+// reads what was logged since this call.
 func captureLogs(t *testing.T) func() string {
 	t.Helper()
-	f, err := os.Create(filepath.Join(t.TempDir(), "log"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	stderr, ginWriter := os.Stderr, gin.DefaultErrorWriter
-	os.Stderr, gin.DefaultErrorWriter = f, f
-	t.Cleanup(func() {
-		os.Stderr, gin.DefaultErrorWriter = stderr, ginWriter
-		f.Close()
-	})
-	if err := logger.Initialize("debug", "json"); err != nil {
-		t.Fatal(err)
-	}
-	return func() string {
-		b, err := os.ReadFile(f.Name())
+	ginWriter := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = logFile
+	t.Cleanup(func() { gin.DefaultErrorWriter = ginWriter })
+	read := func() string {
+		b, err := os.ReadFile(logFile.Name())
 		if err != nil {
 			t.Fatal(err)
 		}
 		return string(b)
 	}
+	before := len(read())
+	return func() string { return read()[before:] }
 }
 
 // onlyReader hides the length, so the client sends a chunked body.
