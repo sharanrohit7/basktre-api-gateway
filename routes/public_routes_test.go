@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/basktre/api-gateway/internal/middlewares"
 	"github.com/basktre/api-gateway/internal/proxy"
 	"github.com/gin-gonic/gin"
 )
@@ -296,5 +297,135 @@ func TestCashfreeWebhookIPAllowlist(t *testing.T) {
 	}
 	if code := send("203.0.113.9:40000", "52.66.101.190"); code != http.StatusForbidden || calls != 1 {
 		t.Fatalf("spoofed X-Real-IP from a direct caller: status %d, calls %d", code, calls)
+	}
+}
+
+func TestEmailOTPRoutesAndSessionAuthWiring(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const secret = "0123456789abcdef0123456789abcdef"
+	t.Setenv("SESSION_JWT_SECRET", secret)
+	t.Setenv("GATEWAY_INTERNAL_SECRET", "shared-secret")
+	t.Setenv("GOOGLE_CLIENT_ID", "")
+
+	var gotPath, gotSecret, gotUserID, gotUserSub, gotUserEmail string
+	downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		gotSecret = r.Header.Get("X-Basktre-Gateway-Secret")
+		gotUserID = r.Header.Get("X-User-Id")
+		gotUserSub = r.Header.Get("X-User-Sub")
+		gotUserEmail = r.Header.Get("X-User-Email")
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		if r.URL.Path == "/api/v1/auth/email/verify-otp" {
+			_, _ = io.WriteString(w, `{"success":true,"data":{"user":{"id":42,"email":"otp@example.com","name":"OTP","status":"active"}}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"success":true}`)
+	}))
+	defer downstream.Close()
+	t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+	engine := gin.New()
+	PublicRoutes(engine)
+
+	// send-otp strips spoofed X-User-Id and forwards gateway secret only.
+	sendReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/email/send-otp", strings.NewReader(`{"email":"otp@example.com"}`))
+	sendReq.RemoteAddr = "127.0.0.1:40000"
+	sendReq.Header.Set("X-Real-IP", "198.51.100.1")
+	sendReq.Header.Set("X-User-Id", "999")
+	sendReq.Header.Set("X-User-Sub", "spoof-sub")
+	sendResp := httptest.NewRecorder()
+	engine.ServeHTTP(sendResp, sendReq)
+	if sendResp.Code != http.StatusOK {
+		t.Fatalf("send-otp status = %d, want 200; body=%s", sendResp.Code, sendResp.Body.String())
+	}
+	if gotPath != "/api/v1/auth/email/send-otp" || gotSecret != "shared-secret" || gotUserID != "" || gotUserSub != "" {
+		t.Fatalf("send-otp upstream got path=%q secret=%q uid=%q sub=%q", gotPath, gotSecret, gotUserID, gotUserSub)
+	}
+
+	// send-otp enforces per-IP burst limit (default burst 5).
+	for i := 0; i < 4; i++ {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/email/send-otp", strings.NewReader(`{"email":"otp@example.com"}`))
+		r.RemoteAddr = "127.0.0.1:40000"
+		r.Header.Set("X-Real-IP", "198.51.100.1")
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("send-otp request %d status = %d, want 200", i+2, w.Code)
+		}
+	}
+	limitedReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/email/send-otp", strings.NewReader(`{"email":"otp@example.com"}`))
+	limitedReq.RemoteAddr = "127.0.0.1:40000"
+	limitedReq.Header.Set("X-Real-IP", "198.51.100.1")
+	limitedResp := httptest.NewRecorder()
+	engine.ServeHTTP(limitedResp, limitedReq)
+	if limitedResp.Code != http.StatusTooManyRequests {
+		t.Fatalf("send-otp 6th request status = %d, want 429; body=%s", limitedResp.Code, limitedResp.Body.String())
+	}
+
+	// verify-otp mints session JWT.
+	verifyReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/email/verify-otp", strings.NewReader(`{"email":"otp@example.com","otp":"123456"}`))
+	verifyReq.RemoteAddr = "127.0.0.1:40000"
+	verifyReq.Header.Set("X-Real-IP", "198.51.100.2")
+	verifyReq.Header.Set("X-User-Id", "999")
+	verifyResp := httptest.NewRecorder()
+	engine.ServeHTTP(verifyResp, verifyReq)
+	if verifyResp.Code != http.StatusOK {
+		t.Fatalf("verify-otp status = %d, want 200; body=%s", verifyResp.Code, verifyResp.Body.String())
+	}
+	if !strings.Contains(verifyResp.Body.String(), `"token_type":"Bearer"`) {
+		t.Fatalf("verify-otp missing token_type: %s", verifyResp.Body.String())
+	}
+	if gotUserID != "" || gotSecret != "shared-secret" {
+		t.Fatalf("verify-otp upstream got secret=%q uid=%q", gotSecret, gotUserID)
+	}
+
+	// verify-otp enforces per-IP burst limit (default burst 10).
+	for i := 0; i < 10; i++ {
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/email/verify-otp", strings.NewReader(`{"email":"otp@example.com","otp":"123456"}`))
+		r.RemoteAddr = "127.0.0.1:40000"
+		r.Header.Set("X-Real-IP", "198.51.100.3")
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, r)
+		if w.Code != http.StatusOK {
+			t.Fatalf("verify-otp request %d status = %d, want 200", i+1, w.Code)
+		}
+	}
+	verifyLimitedReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/email/verify-otp", strings.NewReader(`{"email":"otp@example.com","otp":"123456"}`))
+	verifyLimitedReq.RemoteAddr = "127.0.0.1:40000"
+	verifyLimitedReq.Header.Set("X-Real-IP", "198.51.100.3")
+	verifyLimitedResp := httptest.NewRecorder()
+	engine.ServeHTTP(verifyLimitedResp, verifyLimitedReq)
+	if verifyLimitedResp.Code != http.StatusTooManyRequests {
+		t.Fatalf("verify-otp 11th request status = %d, want 429; body=%s", verifyLimitedResp.Code, verifyLimitedResp.Body.String())
+	}
+
+	token, _, err := middlewares.MintSessionJWT(42, "otp@example.com", "OTP")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// AuthMiddleware routes accept session JWT and forward X-User-Id (no X-User-Sub).
+	wsReq := httptest.NewRequest(http.MethodGet, "/api/v1/workspace/user/42", nil)
+	wsReq.Header.Set("Authorization", "Bearer "+token)
+	wsReq.Header.Set("X-User-Id", "999")
+	wsReq.Header.Set("X-User-Sub", "spoof-sub")
+	wsResp := httptest.NewRecorder()
+	engine.ServeHTTP(wsResp, wsReq)
+	if wsResp.Code != http.StatusOK {
+		t.Fatalf("workspace status = %d, want 200; body=%s", wsResp.Code, wsResp.Body.String())
+	}
+	if gotUserID != "42" || gotUserEmail != "otp@example.com" || gotUserSub != "" {
+		t.Fatalf("workspace upstream got uid=%q email=%q sub=%q", gotUserID, gotUserEmail, gotUserSub)
+	}
+
+	// google-login stays on GoogleAuthMiddleware (not AuthMiddleware), so with
+	// GOOGLE_CLIENT_ID unset it refuses to accept the valid email session JWT.
+	googleReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/google-login", nil)
+	googleReq.Header.Set("Authorization", "Bearer "+token)
+	googleResp := httptest.NewRecorder()
+	engine.ServeHTTP(googleResp, googleReq)
+	if googleResp.Code != http.StatusInternalServerError {
+		t.Fatalf("google-login status = %d, want 500 (GoogleAuthMiddleware without GOOGLE_CLIENT_ID); body=%s", googleResp.Code, googleResp.Body.String())
 	}
 }
