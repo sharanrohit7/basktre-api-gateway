@@ -2,6 +2,8 @@
 # Secrets stay empty: set them on the server or through the environment.
 #   GATEWAY_INTERNAL_SECRET -> server.security.gateway_internal_secret (same value as the router)
 #   GOOGLE_CLIENT_ID        -> google.clientID
+#   SESSION_JWT_SECRET      -> auth.session.jwt_secret (min 32 bytes; empty disables email OTP verify with 503)
+#   SESSION_JWT_TTL_HOURS   -> auth.session.ttl_hours
 #   DOWNSTREAM_BASE_URL     -> downstream.baseURL
 #   PORT                    -> server.port (the CI health check expects 3000)
 # config/config.local.yaml is merged on top of config.yaml, empty values included.
@@ -69,6 +71,26 @@ notification:
 
 google:
   clientID: ""
+
+auth:
+  session:
+    # Minimum 32 bytes (e.g. openssl rand -base64 32). Prefer SESSION_JWT_SECRET in production;
+    # leaving this empty fails POST /api/v1/auth/email/verify-otp with 503 before calling the router.
+    jwt_secret: ""
+    # Session JWT lifetime in hours (24 = 1 day). Override via SESSION_JWT_TTL_HOURS.
+    ttl_hours: 24
+    max_ttl_hours: 720          # cap applied to ttl_hours / SESSION_JWT_TTL_HOURS (30 days)
+    clock_skew_seconds: 30      # allowed skew for iat/nbf (clamped 0..300; never applied to exp)
+    max_token_bytes: 4096
+    issuer: "basktre-api-gateway"
+    audience: "basktre-dashboard"
+  email_otp:
+    send_per_minute: 10
+    send_burst: 5
+    verify_per_minute: 20
+    verify_burst: 10
+    max_body_bytes: 4096
+    max_verify_response_bytes: 65536
 
 downstream:
   baseURL: "http://localhost:8080"

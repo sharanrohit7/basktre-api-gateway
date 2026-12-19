@@ -10,6 +10,7 @@ const (
 	// ErrRequestTooLarge is the code the router uses for its own 413.
 	ErrRequestTooLarge ErrorCode = "REQUEST_TOO_LARGE"
 	// ErrNotFound is the code the router uses for its own 404.
-	ErrNotFound         ErrorCode = "NOT_FOUND"
-	ErrMethodNotAllowed ErrorCode = "METHOD_NOT_ALLOWED"
+	ErrNotFound           ErrorCode = "NOT_FOUND"
+	ErrMethodNotAllowed   ErrorCode = "METHOD_NOT_ALLOWED"
+	ErrServiceUnavailable ErrorCode = "SERVICE_UNAVAILABLE"
 )

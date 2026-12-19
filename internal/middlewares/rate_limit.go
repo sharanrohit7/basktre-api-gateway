@@ -24,6 +24,14 @@ const (
 	defaultRateLimitTTLSeconds         = 300
 	defaultRateLimitWarningThrottleSec = 60
 	defaultRateLimitIPHeader           = "X-Real-IP"
+	headerRetryAfter                   = "Retry-After"
+	secondsPerMinute                   = 60.0
+
+	emailOTPRateLimitConfigKey     = "auth.email_otp"
+	defaultEmailOTPSendPerMinute   = 10
+	defaultEmailOTPSendBurst       = 5
+	defaultEmailOTPVerifyPerMinute = 20
+	defaultEmailOTPVerifyBurst     = 10
 )
 
 var (
@@ -46,6 +54,36 @@ type rateLimitConfig struct {
 func RateLimitMiddleware() gin.HandlerFunc {
 	qps := config.GetPositiveIntDefault(rateLimitConfigKey+".qps", defaultRateLimitQPS)
 	burst := config.GetPositiveIntDefault(rateLimitConfigKey+".burst", qps)
+	cfg := baseRateLimitConfig()
+	cfg.qps = float64(qps)
+	cfg.burst = burst
+	handler, _ := newRateLimitHandler(context.Background(), cfg)
+	return handler
+}
+
+// EmailOTPSendRateLimitMiddleware applies per-IP limits to POST /api/v1/auth/email/send-otp.
+func EmailOTPSendRateLimitMiddleware() gin.HandlerFunc {
+	perMinute := config.GetPositiveIntDefault(emailOTPRateLimitConfigKey+".send_per_minute", defaultEmailOTPSendPerMinute)
+	burst := config.GetPositiveIntDefault(emailOTPRateLimitConfigKey+".send_burst", defaultEmailOTPSendBurst)
+	return routeRateLimitMiddleware(perMinute, burst)
+}
+
+// EmailOTPVerifyRateLimitMiddleware applies per-IP limits to POST /api/v1/auth/email/verify-otp.
+func EmailOTPVerifyRateLimitMiddleware() gin.HandlerFunc {
+	perMinute := config.GetPositiveIntDefault(emailOTPRateLimitConfigKey+".verify_per_minute", defaultEmailOTPVerifyPerMinute)
+	burst := config.GetPositiveIntDefault(emailOTPRateLimitConfigKey+".verify_burst", defaultEmailOTPVerifyBurst)
+	return routeRateLimitMiddleware(perMinute, burst)
+}
+
+func routeRateLimitMiddleware(perMinute, burst int) gin.HandlerFunc {
+	cfg := baseRateLimitConfig()
+	cfg.qps = float64(perMinute) / secondsPerMinute
+	cfg.burst = burst
+	handler, _ := newRateLimitHandler(context.Background(), cfg)
+	return handler
+}
+
+func baseRateLimitConfig() rateLimitConfig {
 	ttlSeconds := config.GetPositiveIntDefault(rateLimitConfigKey+".ttl_seconds", defaultRateLimitTTLSeconds)
 	warnThrottleSec := config.GetPositiveIntDefault(rateLimitConfigKey+".warning_throttle_seconds", defaultRateLimitWarningThrottleSec)
 	trusted := config.GetStringSlice(rateLimitConfigKey + ".trusted_proxies")
@@ -53,16 +91,12 @@ func RateLimitMiddleware() gin.HandlerFunc {
 		trusted = defaultRateLimitTrustedProxies
 	}
 	clientIPHeader := config.GetStringDefault(rateLimitConfigKey+".client_ip_header", defaultRateLimitIPHeader)
-
-	handler, _ := newRateLimitHandler(context.Background(), rateLimitConfig{
-		qps:            float64(qps),
-		burst:          burst,
+	return rateLimitConfig{
 		ttl:            time.Duration(ttlSeconds) * time.Second,
 		warnThrottle:   time.Duration(warnThrottleSec) * time.Second,
 		trustedProxies: trusted,
 		clientIPHeader: clientIPHeader,
-	})
-	return handler
+	}
 }
 
 func parseTrustedProxies(entries []string) []netip.Prefix {
@@ -97,6 +131,7 @@ func newRateLimitHandler(ctx context.Context, cfg rateLimitConfig) (gin.HandlerF
 	lmt := tollbooth.NewLimiter(cfg.qps, &limiter.ExpirableOptions{DefaultExpirationTTL: cfg.ttl})
 	lmt.SetBurst(cfg.burst)
 	lmt.SetTokenBucketExpirationTTL(cfg.ttl)
+	lmt.SetIPLookups([]string{"RemoteAddr"})
 	throttle := newWarnThrottle(cfg.warnThrottle, cfg.now)
 
 	cleanupInterval := cfg.ttl / 2
@@ -133,7 +168,7 @@ func newRateLimitHandler(ctx context.Context, cfg rateLimitConfig) (gin.HandlerF
 			httpErr = tollbooth.LimitByRequest(lmt, c.Writer, c.Request)
 		}
 		if httpErr != nil {
-			c.Header("Retry-After", retryAfter)
+			c.Header(headerRetryAfter, retryAfter)
 			brerr.RespondError(c, brerr.RateLimitExceeded())
 			c.Abort()
 			return
