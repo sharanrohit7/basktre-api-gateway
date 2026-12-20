@@ -2,8 +2,10 @@ package config
 
 import (
 	"fmt"
+	"log"
 	"math"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -93,6 +95,18 @@ func MustInit(filePath string) {
 	}
 }
 
+// ReplaceForTest loads YAML from filePath into the global config and returns a
+// restore function for cleanup. Intended for tests only.
+func ReplaceForTest(filePath string) (func(), error) {
+	data, err := loadFile(filePath)
+	if err != nil {
+		return nil, err
+	}
+	prev := instance
+	instance = &Config{data: data}
+	return func() { instance = prev }, nil
+}
+
 func (c *Config) lookup(key string) (interface{}, bool) {
 	if c == nil || c.data == nil {
 		return nil, false
@@ -132,6 +146,27 @@ func GetStringDefault(key, def string) string {
 	return fmt.Sprintf("%v", v)
 }
 
+func GetStringTrimmed(key string) string { return GetStringTrimmedDefault(key, "") }
+
+// GetStringTrimmedDefault returns the trimmed derived env var if non-empty,
+// otherwise the trimmed YAML value, else def.
+func GetStringTrimmedDefault(key, def string) string {
+	if env := strings.TrimSpace(os.Getenv(toEnvKey(key))); env != "" {
+		return env
+	}
+	if instance == nil {
+		return def
+	}
+	v, ok := instance.lookup(key)
+	if !ok || v == nil {
+		return def
+	}
+	if s := strings.TrimSpace(fmt.Sprintf("%v", v)); s != "" {
+		return s
+	}
+	return def
+}
+
 func GetBool(key string) bool {
 	if strings.EqualFold(os.Getenv(toEnvKey(key)), "true") {
 		return true
@@ -145,6 +180,30 @@ func GetBool(key string) bool {
 	}
 	b, _ := v.(bool)
 	return b
+}
+
+// GetBoolDefault returns the configured boolean, checking the derived env var
+// first (via strconv.ParseBool), then YAML config, else def.
+func GetBoolDefault(key string, def bool) bool {
+	envKey := toEnvKey(key)
+	if env := strings.TrimSpace(os.Getenv(envKey)); env != "" {
+		if b, err := strconv.ParseBool(env); err == nil {
+			return b
+		}
+		log.Printf("config: invalid boolean value in env %s for key %s; falling back", envKey, key)
+	}
+	if instance == nil {
+		return def
+	}
+	v, ok := instance.lookup(key)
+	if !ok || v == nil {
+		return def
+	}
+	if b, ok := v.(bool); ok {
+		return b
+	}
+	log.Printf("config: invalid boolean YAML value (type %T) for key %s; falling back to default %t", v, key, def)
+	return def
 }
 
 func GetIntDefault(key string, def int) int {

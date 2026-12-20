@@ -41,6 +41,11 @@ func PublicRoutes(engine *gin.Engine) {
 			emailAuth.POST("/verify-otp", middlewares.EmailOTPVerifyRateLimitMiddleware(), fwd.EmailOTPVerifyHandler(middlewares.SessionJWTConfigured, middlewares.MintSessionJWT))
 		}
 
+		githubAuth := api.Group("/auth/github")
+		{
+			githubAuth.POST("/exchange", middlewares.GitHubExchangeRateLimitMiddleware(), fwd.GitHubExchangeHandler(middlewares.GitHubAuthEnabled, middlewares.SessionJWTConfigured, middlewares.MintSessionJWT))
+		}
+
 		workspaces := api.Group("/workspace", middlewares.AuthMiddleware())
 		{
 			workspaces.POST("", fwd.GatewayAuthHandler())

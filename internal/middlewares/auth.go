@@ -3,6 +3,7 @@ package middlewares
 import (
 	"strconv"
 
+	brconfig "github.com/basktre/api-gateway/pkg/config"
 	brerr "github.com/basktre/api-gateway/pkg/errors"
 	"github.com/gin-gonic/gin"
 )
@@ -12,7 +13,15 @@ const (
 	ContextForwardUserEmail = "forward_user_email"
 	ContextForwardUserSub   = "forward_user_sub"
 	ContextForwardUserName  = "forward_user_name"
+
+	githubAuthEnabledConfig = "auth.github.enabled"
 )
+
+// GitHubAuthEnabled reports whether GitHub OAuth session exchange is enabled.
+// Defaults to false so the route stays closed until explicitly enabled.
+func GitHubAuthEnabled() bool {
+	return brconfig.GetBoolDefault(githubAuthEnabledConfig, false)
+}
 
 // AuthMiddleware accepts either a gateway-issued HS256 session JWT (forwarding
 // user ID) or a Google ID token (forwarding Google subject).
@@ -28,6 +37,16 @@ func AuthMiddleware() gin.HandlerFunc {
 		if claims, valid := VerifySessionJWT(token); valid {
 			setSessionIdentity(c, claims)
 			c.Next()
+			return
+		}
+
+		if !GoogleAuthEnabled() {
+			if SessionJWTConfigured() {
+				brerr.RespondError(c, brerr.New(brerr.ErrUnauthorized, "invalid or expired bearer token"))
+			} else {
+				brerr.RespondError(c, brerr.New(brerr.ErrServiceUnavailable, "gateway authentication is not configured"))
+			}
+			c.Abort()
 			return
 		}
 

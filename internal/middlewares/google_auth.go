@@ -11,11 +11,19 @@ import (
 )
 
 const (
-	headerAuthorization  = "Authorization"
-	bearerPrefix         = "Bearer "
-	googleClientIDEnv    = "GOOGLE_CLIENT_ID"
-	googleClientIDConfig = "google.clientID"
+	headerAuthorization     = "Authorization"
+	bearerPrefix            = "Bearer "
+	googleClientIDEnv       = "GOOGLE_CLIENT_ID"
+	googleClientIDConfig    = "google.clientID"
+	newGoogleClientIDConfig = "auth.google.client_id"
+	googleAuthEnabledConfig = "auth.google.enabled"
 )
+
+// GoogleAuthEnabled reports whether Google ID-token authentication is enabled.
+// Defaults to true so existing deployments without the flag keep working.
+func GoogleAuthEnabled() bool {
+	return brconfig.GetBoolDefault(googleAuthEnabledConfig, true)
+}
 
 type googleIdentity struct {
 	email string
@@ -28,6 +36,13 @@ var validateGoogleIDToken = idtoken.Validate
 
 func GoogleAuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
+		if !GoogleAuthEnabled() {
+			MarkExpectedServiceUnavailable(c)
+			brerr.RespondError(c, brerr.New(brerr.ErrServiceUnavailable, "google authentication is disabled"))
+			c.Abort()
+			return
+		}
+
 		token, ok := extractBearerToken(c)
 		if !ok {
 			brerr.RespondError(c, brerr.New(brerr.ErrUnauthorized, "missing or invalid bearer token"))
@@ -106,7 +121,11 @@ func identityFromGooglePayload(payload *idtoken.Payload) (googleIdentity, brerr.
 }
 
 func resolveGoogleClientID() string {
-	return selectGoogleClientID(os.Getenv(googleClientIDEnv), brconfig.GetString(googleClientIDConfig))
+	configValue := SelectConfiguredValue(
+		brconfig.GetStringTrimmed(newGoogleClientIDConfig),
+		brconfig.GetStringTrimmed(googleClientIDConfig),
+	)
+	return selectGoogleClientID(os.Getenv(googleClientIDEnv), configValue)
 }
 
 func selectGoogleClientID(envValue, configValue string) string {

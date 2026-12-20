@@ -1,8 +1,10 @@
 # Example configuration for basktre-api-gateway. No real values belong here.
 # Secrets stay empty: set them on the server or through the environment.
 #   GATEWAY_INTERNAL_SECRET -> server.security.gateway_internal_secret (same value as the router)
-#   GOOGLE_CLIENT_ID        -> google.clientID
-#   SESSION_JWT_SECRET      -> auth.session.jwt_secret (min 32 bytes; empty disables email OTP verify with 503)
+#   GOOGLE_CLIENT_ID        -> auth.google.client_id (legacy fallback: google.clientID)
+#   AUTH_GOOGLE_ENABLED     -> auth.google.enabled (default true)
+#   AUTH_GITHUB_ENABLED     -> auth.github.enabled (default false)
+#   SESSION_JWT_SECRET      -> auth.session.jwt_secret (min 32 bytes; empty disables session-minting auth routes with 503)
 #   SESSION_JWT_TTL_HOURS   -> auth.session.ttl_hours
 #   DOWNSTREAM_BASE_URL     -> downstream.baseURL
 #   PORT                    -> server.port (the CI health check expects 3000)
@@ -69,13 +71,10 @@ notification:
   slack:
     webhookURL: ""
 
-google:
-  clientID: ""
-
 auth:
   session:
     # Minimum 32 bytes (e.g. openssl rand -base64 32). Prefer SESSION_JWT_SECRET in production;
-    # leaving this empty fails POST /api/v1/auth/email/verify-otp with 503 before calling the router.
+    # leaving this empty fails email OTP verify and GitHub exchange with 503 before calling the router.
     jwt_secret: ""
     # Session JWT lifetime in hours (24 = 1 day). Override via SESSION_JWT_TTL_HOURS.
     ttl_hours: 24
@@ -84,11 +83,24 @@ auth:
     max_token_bytes: 4096
     issuer: "basktre-api-gateway"
     audience: "basktre-dashboard"
+  google:
+    # Defaults to true when omitted so existing deployments continue working.
+    enabled: true
+    # Prefer GOOGLE_CLIENT_ID in production. Legacy google.clientID is still read
+    # as a fallback when both GOOGLE_CLIENT_ID and auth.google.client_id are empty.
+    client_id: ""
   email_otp:
     send_per_minute: 10
     send_burst: 5
     verify_per_minute: 20
     verify_burst: 10
+    max_body_bytes: 4096
+    max_verify_response_bytes: 65536
+  github:
+    # Defaults to false so POST /api/v1/auth/github/exchange fails closed with 503.
+    enabled: false
+    exchange_per_minute: 10
+    exchange_burst: 5
     max_body_bytes: 4096
     max_verify_response_bytes: 65536
 

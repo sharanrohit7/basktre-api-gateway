@@ -2,6 +2,8 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"io"
@@ -693,6 +695,392 @@ func TestEmailOTPVerifyHandler(t *testing.T) {
 					t.Fatalf("status = %d, want 502; body=%s", resp.Code, resp.Body.String())
 				}
 			})
+		}
+	})
+}
+
+func TestGitHubExchangeHandler(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	t.Setenv(gatewaySecretEnv, "shared-secret")
+
+	t.Run("fails closed with 503 before calling upstream when disabled or unconfigured", func(t *testing.T) {
+		calls := 0
+		downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer downstream.Close()
+		t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+		cases := []struct {
+			name         string
+			enabled      func() bool
+			configured   func() bool
+			mint         func(int64, string, string) (string, time.Time, error)
+			wantExpected bool
+		}{
+			{"disabled", func() bool { return false }, func() bool { return true }, func(int64, string, string) (string, time.Time, error) { return "tok", time.Now(), nil }, true},
+			{"enabled nil fails closed", nil, func() bool { return true }, func(int64, string, string) (string, time.Time, error) { return "tok", time.Now(), nil }, true},
+			{"jwt secret missing", func() bool { return true }, func() bool { return false }, func(int64, string, string) (string, time.Time, error) { return "tok", time.Now(), nil }, false},
+			{"mint nil", func() bool { return true }, func() bool { return true }, nil, false},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var markedExpected bool
+				engine := gin.New()
+				engine.Use(func(c *gin.Context) {
+					c.Next()
+					markedExpected = c.GetBool("expected_service_unavailable")
+				})
+				fwd := NewForwarder()
+				engine.POST("/api/v1/auth/github/exchange", fwd.GitHubExchangeHandler(tc.enabled, tc.configured, tc.mint))
+
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/github/exchange", strings.NewReader(`{"code":"abc"}`))
+				resp := httptest.NewRecorder()
+				engine.ServeHTTP(resp, req)
+				if resp.Code != http.StatusServiceUnavailable {
+					t.Fatalf("status = %d, want 503; body=%s", resp.Code, resp.Body.String())
+				}
+				if markedExpected != tc.wantExpected {
+					t.Fatalf("expected_service_unavailable = %v, want %v", markedExpected, tc.wantExpected)
+				}
+			})
+		}
+		if calls != 0 {
+			t.Fatalf("upstream called %d times, want 0", calls)
+		}
+	})
+
+	t.Run("rewrites path to /api/v1/auth/github/login, strips identity headers, strips stale headers, mints JWT", func(t *testing.T) {
+		exp := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+		var gotPath string
+		downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			if got := r.Header.Get(gatewaySecretHeader); got != "shared-secret" {
+				t.Errorf("gateway secret = %q, want shared-secret", got)
+			}
+			for _, h := range []string{"Authorization", "X-User-Id", "X-User-Sub", "X-User-Email", "X-User-Name"} {
+				if got := r.Header.Get(h); got != "" {
+					t.Errorf("header %s leaked downstream: %q", h, got)
+				}
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"stale"`)
+			w.Header().Set("Content-MD5", "abc==")
+			w.Header().Set("Digest", "sha-256=abc")
+			w.Header().Set("X-Request-Id", "upstream-id")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"success":true,"data":{"user":{"id":101,"email":"gh@example.com","name":"GH User","status":"active"},"is_new_user":true}}`)
+		}))
+		defer downstream.Close()
+		t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+		var gotUserID int64
+		var gotEmail, gotName string
+		engine := gin.New()
+		engine.Use(middlewares.RequestIDMiddleware())
+		fwd := NewForwarder()
+		engine.POST("/api/v1/auth/github/exchange", fwd.GitHubExchangeHandler(
+			func() bool { return true },
+			func() bool { return true },
+			func(userID int64, email, name string) (string, time.Time, error) {
+				gotUserID, gotEmail, gotName = userID, email, name
+				return "gh.jwt.token", exp, nil
+			},
+		))
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/github/exchange", strings.NewReader(`{"code":"oauth-code"}`))
+		req.Header.Set("Authorization", "Bearer spoof")
+		req.Header.Set(gatewaySecretHeader, "spoof-secret")
+		req.Header.Set("X-User-Id", "999")
+		req.Header.Set("X-User-Sub", "spoof-sub")
+		req.Header.Set("X-User-Email", "spoof@example.com")
+		req.Header.Set("X-User-Name", "Spoof")
+		resp := httptest.NewRecorder()
+		engine.ServeHTTP(resp, req)
+
+		if resp.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", resp.Code, resp.Body.String())
+		}
+		if gotPath != "/api/v1/auth/github/login" {
+			t.Fatalf("downstream path = %q, want /api/v1/auth/github/login", gotPath)
+		}
+		if gotUserID != 101 || gotEmail != "gh@example.com" || gotName != "GH User" {
+			t.Fatalf("mint args = (%d, %q, %q), want (101, gh@example.com, GH User)", gotUserID, gotEmail, gotName)
+		}
+		for _, h := range []string{"ETag", "Content-MD5", "Digest", "Transfer-Encoding", "X-Content-Type-Options"} {
+			if got := resp.Header().Get(h); got != "" {
+				t.Fatalf("header %s leaked: %q", h, got)
+			}
+		}
+		reqIDs := resp.Header().Values("X-Request-Id")
+		if len(reqIDs) != 1 || reqIDs[0] == "" || reqIDs[0] == "upstream-id" {
+			t.Fatalf("X-Request-Id values = %v, want single gateway-generated ID", reqIDs)
+		}
+		if !strings.Contains(resp.Body.String(), `"token":"gh.jwt.token"`) || !strings.Contains(resp.Body.String(), `"token_type":"Bearer"`) {
+			t.Fatalf("missing minted token fields: %s", resp.Body.String())
+		}
+	})
+
+	t.Run("passes non-200 status, body, and Retry-After through unchanged", func(t *testing.T) {
+		downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/auth/github/login" {
+				t.Errorf("downstream path = %q, want /api/v1/auth/github/login", r.URL.Path)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = io.WriteString(w, `{"success":false,"error":{"code":"UNAUTHORIZED","message":"bad code"}}`)
+		}))
+		defer downstream.Close()
+		t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+		engine := gin.New()
+		fwd := NewForwarder()
+		engine.POST("/api/v1/auth/github/exchange", fwd.GitHubExchangeHandler(
+			func() bool { return true },
+			func() bool { return true },
+			func(int64, string, string) (string, time.Time, error) {
+				t.Fatal("mint must not be called on non-200")
+				return "", time.Time{}, nil
+			},
+		))
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/github/exchange", strings.NewReader(`{"code":"bad"}`))
+		resp := httptest.NewRecorder()
+		engine.ServeHTTP(resp, req)
+		if resp.Code != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401; body=%s", resp.Code, resp.Body.String())
+		}
+		if resp.Header().Get("Retry-After") != "30" {
+			t.Fatalf("Retry-After = %q, want 30", resp.Header().Get("Retry-After"))
+		}
+		if !strings.Contains(resp.Body.String(), "bad code") {
+			t.Fatalf("unexpected body: %s", resp.Body.String())
+		}
+	})
+
+	t.Run("rejects oversized request body with 413 before calling upstream", func(t *testing.T) {
+		calls := 0
+		downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer downstream.Close()
+		t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+		engine := gin.New()
+		fwd := NewForwarder()
+		engine.POST("/api/v1/auth/github/exchange", fwd.GitHubExchangeHandler(
+			func() bool { return true },
+			func() bool { return true },
+			func(int64, string, string) (string, time.Time, error) { return "tok", time.Now(), nil },
+		))
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/github/exchange", strings.NewReader(strings.Repeat("x", defaultMaxAuthBodyBytes+1)))
+		resp := httptest.NewRecorder()
+		engine.ServeHTTP(resp, req)
+		if resp.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413; body=%s", resp.Code, resp.Body.String())
+		}
+
+		chunkedReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/github/exchange", io.NopCloser(strings.NewReader(strings.Repeat("x", defaultMaxAuthBodyBytes+1))))
+		chunkedReq.ContentLength = -1
+		chunkedResp := httptest.NewRecorder()
+		engine.ServeHTTP(chunkedResp, chunkedReq)
+		if chunkedResp.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("chunked status = %d, want 413; body=%s", chunkedResp.Code, chunkedResp.Body.String())
+		}
+
+		if calls != 0 {
+			t.Fatalf("upstream called %d times, want 0", calls)
+		}
+	})
+
+	t.Run("rejects oversized or malformed 200 responses with 502", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{"oversized response", `{"success":true,"pad":"` + strings.Repeat("a", defaultMaxVerifyResponseBytes) + `"}`},
+			{"missing user id", `{"success":true,"data":{"user":{"email":"gh@example.com","status":"active"}}}`},
+			{"malformed json", `{not-json`},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					_, _ = io.WriteString(w, tc.body)
+				}))
+				defer downstream.Close()
+				t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+				engine := gin.New()
+				fwd := NewForwarder()
+				engine.POST("/api/v1/auth/github/exchange", fwd.GitHubExchangeHandler(
+					func() bool { return true },
+					func() bool { return true },
+					func(int64, string, string) (string, time.Time, error) {
+						t.Fatal("mint must not be called for invalid response")
+						return "", time.Time{}, nil
+					},
+				))
+
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/github/exchange", strings.NewReader(`{"code":"abc"}`))
+				resp := httptest.NewRecorder()
+				engine.ServeHTTP(resp, req)
+				if resp.Code != http.StatusBadGateway {
+					t.Fatalf("status = %d, want 502; body=%s", resp.Code, resp.Body.String())
+				}
+			})
+		}
+	})
+
+	t.Run("returns 502 when upstream is unreachable", func(t *testing.T) {
+		downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+		downstream.Close()
+
+		engine := gin.New()
+		fwd := NewForwarder()
+		engine.POST("/api/v1/auth/github/exchange", fwd.GitHubExchangeHandler(
+			func() bool { return true },
+			func() bool { return true },
+			func(int64, string, string) (string, time.Time, error) {
+				t.Fatal("mint must not be called when upstream is unreachable")
+				return "", time.Time{}, nil
+			},
+		))
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/github/exchange", strings.NewReader(`{"code":"abc"}`))
+		resp := httptest.NewRecorder()
+		engine.ServeHTTP(resp, req)
+		if resp.Code != http.StatusBadGateway {
+			t.Fatalf("status = %d, want 502; body=%s", resp.Code, resp.Body.String())
+		}
+	})
+
+	t.Run("decompresses gzipped 200 response and strips Content-Encoding", func(t *testing.T) {
+		exp := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+		var gzBuf bytes.Buffer
+		gz := gzip.NewWriter(&gzBuf)
+		if _, err := gz.Write([]byte(`{"success":true,"data":{"user":{"id":202,"email":"gz@example.com","name":"GZ","status":"active"}}}`)); err != nil {
+			t.Fatal(err)
+		}
+		if err := gz.Close(); err != nil {
+			t.Fatal(err)
+		}
+
+		downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Accept-Encoding"); got != "gzip" {
+				t.Errorf("expected transport-negotiated Accept-Encoding: gzip, got %q", got)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(gzBuf.Bytes())
+		}))
+		defer downstream.Close()
+		t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+		engine := gin.New()
+		fwd := NewForwarder()
+		engine.POST("/api/v1/auth/github/exchange", fwd.GitHubExchangeHandler(
+			func() bool { return true },
+			func() bool { return true },
+			func(userID int64, email, name string) (string, time.Time, error) {
+				if userID != 202 || email != "gz@example.com" || name != "GZ" {
+					t.Errorf("unexpected mint args: (%d, %q, %q)", userID, email, name)
+				}
+				return "gz.jwt.token", exp, nil
+			},
+		))
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/github/exchange", strings.NewReader(`{"code":"abc"}`))
+		req.Header.Set("Accept-Encoding", "br, gzip")
+		resp := httptest.NewRecorder()
+		engine.ServeHTTP(resp, req)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", resp.Code, resp.Body.String())
+		}
+		if got := resp.Header().Get("Content-Encoding"); got != "" {
+			t.Fatalf("Content-Encoding leaked: %q", got)
+		}
+		if !strings.Contains(resp.Body.String(), `"token":"gz.jwt.token"`) {
+			t.Fatalf("missing minted token: %s", resp.Body.String())
+		}
+	})
+
+	t.Run("drops client query string on rewritten TargetPath and normalizes missing leading slash", func(t *testing.T) {
+		exp := time.Date(2026, 12, 26, 10, 0, 0, 0, time.UTC)
+		var gotPath, gotQuery string
+		downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotPath = r.URL.Path
+			gotQuery = r.URL.RawQuery
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = io.WriteString(w, `{"success":true,"data":{"user":{"id":303,"email":"qs@example.com","status":"active"}}}`)
+		}))
+		defer downstream.Close()
+		t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+		engine := gin.New()
+		fwd := NewForwarder()
+		engine.POST("/api/v1/auth/github/exchange", fwd.SessionTokenExchangeHandler(SessionTokenExchangeOptions{
+			Enabled:    func() bool { return true },
+			Configured: func() bool { return true },
+			Mint: func(int64, string, string) (string, time.Time, error) {
+				return "qs.jwt.token", exp, nil
+			},
+			TargetPath: "api/v1/auth/github/login",
+		}))
+
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/github/exchange?redirect=https://evil.example&foo=bar", strings.NewReader(`{"code":"abc"}`))
+		resp := httptest.NewRecorder()
+		engine.ServeHTTP(resp, req)
+		if resp.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", resp.Code, resp.Body.String())
+		}
+		if gotPath != "/api/v1/auth/github/login" {
+			t.Fatalf("downstream path = %q, want /api/v1/auth/github/login", gotPath)
+		}
+		if gotQuery != "" {
+			t.Fatalf("client query string leaked onto rewritten target path: %q", gotQuery)
+		}
+	})
+
+	t.Run("rejects invalid TargetPath with 500 before calling upstream", func(t *testing.T) {
+		calls := 0
+		downstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer downstream.Close()
+		t.Setenv("DOWNSTREAM_BASE_URL", downstream.URL)
+
+		for _, badPath := range []string{"/api/v1/auth/github/login?a=1", "/api/v1/auth/github/login#frag", "/api/v1/auth/github login"} {
+			engine := gin.New()
+			fwd := NewForwarder()
+			engine.POST("/test", fwd.SessionTokenExchangeHandler(SessionTokenExchangeOptions{
+				Enabled:    func() bool { return true },
+				Configured: func() bool { return true },
+				Mint:       func(int64, string, string) (string, time.Time, error) { return "tok", time.Now(), nil },
+				TargetPath: badPath,
+			}))
+
+			req := httptest.NewRequest(http.MethodPost, "/test", strings.NewReader(`{}`))
+			resp := httptest.NewRecorder()
+			engine.ServeHTTP(resp, req)
+			if resp.Code != http.StatusInternalServerError {
+				t.Fatalf("bad TargetPath %q: status = %d, want 500; body=%s", badPath, resp.Code, resp.Body.String())
+			}
+		}
+		if calls != 0 {
+			t.Fatalf("upstream called %d times, want 0", calls)
 		}
 	})
 }
