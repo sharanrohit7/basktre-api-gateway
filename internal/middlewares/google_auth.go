@@ -10,48 +10,89 @@ import (
 	"google.golang.org/api/idtoken"
 )
 
+const (
+	headerAuthorization     = "Authorization"
+	bearerPrefix            = "Bearer "
+	googleClientIDEnv       = "GOOGLE_CLIENT_ID"
+	googleClientIDConfig    = "google.clientID"
+	newGoogleClientIDConfig = "auth.google.client_id"
+	googleAuthEnabledConfig = "auth.google.enabled"
+)
+
+// GoogleAuthEnabled reports whether Google ID-token authentication is enabled.
+// Defaults to true so existing deployments without the flag keep working.
+func GoogleAuthEnabled() bool {
+	return brconfig.GetBoolDefault(googleAuthEnabledConfig, true)
+}
+
 type googleIdentity struct {
 	email string
 	sub   string
 	name  string
 }
 
+// validateGoogleIDToken is overridden in tests to avoid live Google cert fetches.
+var validateGoogleIDToken = idtoken.Validate
+
 func GoogleAuthMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		auth := c.GetHeader("Authorization")
-		token := strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
-		if token == "" || token == auth {
+		if !GoogleAuthEnabled() {
+			MarkExpectedServiceUnavailable(c)
+			brerr.RespondError(c, brerr.New(brerr.ErrServiceUnavailable, "google authentication is disabled"))
+			c.Abort()
+			return
+		}
+
+		token, ok := extractBearerToken(c)
+		if !ok {
 			brerr.RespondError(c, brerr.New(brerr.ErrUnauthorized, "missing or invalid bearer token"))
 			c.Abort()
 			return
 		}
 
-		clientID := resolveGoogleClientID()
-		if clientID == "" {
-			brerr.RespondError(c, brerr.New(brerr.ErrInternalServer, "gateway is not configured with GOOGLE_CLIENT_ID"))
-			c.Abort()
-			return
-		}
-
-		payload, err := idtoken.Validate(c.Request.Context(), token, clientID)
-		if err != nil {
-			brerr.RespondError(c, brerr.New(brerr.ErrUnauthorized, "invalid or expired google token"))
-			c.Abort()
-			return
-		}
-
-		identity, appErr := identityFromGooglePayload(payload)
+		identity, appErr := authenticateGoogleToken(c, token)
 		if appErr.Code != "" {
 			brerr.RespondError(c, appErr)
 			c.Abort()
 			return
 		}
 
-		c.Set("forward_user_email", identity.email)
-		c.Set("forward_user_sub", identity.sub)
-		c.Set("forward_user_name", identity.name)
+		setGoogleIdentity(c, identity)
 		c.Next()
 	}
+}
+
+func extractBearerToken(c *gin.Context) (string, bool) {
+	auth := c.GetHeader(headerAuthorization)
+	if !strings.HasPrefix(auth, bearerPrefix) {
+		return "", false
+	}
+	token := strings.TrimSpace(strings.TrimPrefix(auth, bearerPrefix))
+	if token == "" {
+		return "", false
+	}
+	return token, true
+}
+
+func authenticateGoogleToken(c *gin.Context, token string) (googleIdentity, brerr.AppError) {
+	clientID := resolveGoogleClientID()
+	if clientID == "" {
+		return googleIdentity{}, brerr.New(brerr.ErrInternalServer, "gateway is not configured with GOOGLE_CLIENT_ID")
+	}
+
+	payload, err := validateGoogleIDToken(c.Request.Context(), token, clientID)
+	if err != nil {
+		return googleIdentity{}, brerr.New(brerr.ErrUnauthorized, "invalid or expired google token")
+	}
+
+	return identityFromGooglePayload(payload)
+}
+
+func setGoogleIdentity(c *gin.Context, identity googleIdentity) {
+	delete(c.Keys, ContextForwardUserID)
+	c.Set(ContextForwardUserEmail, identity.email)
+	c.Set(ContextForwardUserSub, identity.sub)
+	c.Set(ContextForwardUserName, identity.name)
 }
 
 func identityFromGooglePayload(payload *idtoken.Payload) (googleIdentity, brerr.AppError) {
@@ -80,12 +121,22 @@ func identityFromGooglePayload(payload *idtoken.Payload) (googleIdentity, brerr.
 }
 
 func resolveGoogleClientID() string {
-	return selectGoogleClientID(os.Getenv("GOOGLE_CLIENT_ID"), brconfig.GetString("google.clientID"))
+	configValue := SelectConfiguredValue(
+		brconfig.GetStringTrimmed(newGoogleClientIDConfig),
+		brconfig.GetStringTrimmed(googleClientIDConfig),
+	)
+	return selectGoogleClientID(os.Getenv(googleClientIDEnv), configValue)
 }
 
 func selectGoogleClientID(envValue, configValue string) string {
-	if clientID := strings.TrimSpace(envValue); clientID != "" {
-		return clientID
+	return SelectConfiguredValue(envValue, configValue)
+}
+
+// SelectConfiguredValue returns the trimmed environment value if non-empty,
+// otherwise the trimmed configuration fallback.
+func SelectConfiguredValue(envValue, configValue string) string {
+	if value := strings.TrimSpace(envValue); value != "" {
+		return value
 	}
 	return strings.TrimSpace(configValue)
 }

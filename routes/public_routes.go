@@ -20,7 +20,7 @@ func PublicRoutes(engine *gin.Engine) {
 			models.GET("/catalog", fwd.Handler())
 		}
 
-		dashboardModels := api.Group("/models", middlewares.GoogleAuthMiddleware())
+		dashboardModels := api.Group("/models", middlewares.AuthMiddleware())
 		{
 			dashboardModels.GET("/by-providers", fwd.GatewayAuthHandler())
 		}
@@ -35,7 +35,18 @@ func PublicRoutes(engine *gin.Engine) {
 			auth.POST("/google-login", fwd.GatewayAuthHandler())
 		}
 
-		workspaces := api.Group("/workspace", middlewares.GoogleAuthMiddleware())
+		emailAuth := api.Group("/auth/email")
+		{
+			emailAuth.POST("/send-otp", middlewares.EmailOTPSendRateLimitMiddleware(), fwd.GatewaySecretOnlyHandler())
+			emailAuth.POST("/verify-otp", middlewares.EmailOTPVerifyRateLimitMiddleware(), fwd.EmailOTPVerifyHandler(middlewares.SessionJWTConfigured, middlewares.MintSessionJWT))
+		}
+
+		githubAuth := api.Group("/auth/github")
+		{
+			githubAuth.POST("/exchange", middlewares.GitHubExchangeRateLimitMiddleware(), fwd.GitHubExchangeHandler(middlewares.GitHubAuthEnabled, middlewares.SessionJWTConfigured, middlewares.MintSessionJWT))
+		}
+
+		workspaces := api.Group("/workspace", middlewares.AuthMiddleware())
 		{
 			workspaces.POST("", fwd.GatewayAuthHandler())
 			workspaces.GET("/user/:user_id", fwd.GatewayAuthHandler())
@@ -63,13 +74,13 @@ func PublicRoutes(engine *gin.Engine) {
 			workspaces.DELETE("/:id/fallbacks/:primary_model_tag", fwd.GatewayAuthHandler())
 		}
 
-		wallet := api.Group("/wallet", middlewares.GoogleAuthMiddleware())
+		wallet := api.Group("/wallet", middlewares.AuthMiddleware())
 		{
 			wallet.GET("/:workspace_id", fwd.GatewayAuthHandler())
 		}
 
 		// INR wallet top-ups (Cashfree). The router checks workspace membership.
-		billing := api.Group("/billing", middlewares.GoogleAuthMiddleware())
+		billing := api.Group("/billing", middlewares.AuthMiddleware())
 		{
 			billing.GET("/:workspace_id/fx-rate", fwd.GatewayAuthHandler())
 			billing.GET("/:workspace_id/topups/quote", fwd.GatewayAuthHandler())
@@ -92,7 +103,7 @@ func PublicRoutes(engine *gin.Engine) {
 			webhooks.POST("/cashfree", middlewares.CashfreeWebhookIPAllowlistMiddleware(), fwd.Handler())
 		}
 
-		dashboard := api.Group("/dashboard", middlewares.GoogleAuthMiddleware())
+		dashboard := api.Group("/dashboard", middlewares.AuthMiddleware())
 		{
 			dashboard.GET("/workspace/:id/usage", fwd.GatewayAuthHandler())
 			dashboard.GET("/workspace/:id/usage/daily", fwd.GatewayAuthHandler())
