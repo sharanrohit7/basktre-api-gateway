@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/basktre/api-gateway/internal/middlewares"
 	brconfig "github.com/basktre/api-gateway/pkg/config"
@@ -42,7 +43,10 @@ const (
 	defaultMaxVerifyResponseBytes = 65536
 	emailOTPMaxBodyConfig         = "auth.email_otp.max_body_bytes"
 	emailOTPMaxVerifyRespConfig   = "auth.email_otp.max_verify_response_bytes"
-	activeUserStatus       = "active"
+	githubMaxBodyConfig           = "auth.github.max_body_bytes"
+	githubMaxVerifyRespConfig     = "auth.github.max_verify_response_bytes"
+	githubLoginTargetPath         = "/api/v1/auth/github/login"
+	activeUserStatus              = "active"
 	tokenTypeBearer        = "Bearer"
 	jsonContentType        = "application/json; charset=utf-8"
 
@@ -112,6 +116,14 @@ func emailOTPMaxVerifyResponseBytes() int64 {
 	return int64(brconfig.GetPositiveIntDefault(emailOTPMaxVerifyRespConfig, defaultMaxVerifyResponseBytes))
 }
 
+func githubMaxBodyBytes() int64 {
+	return int64(brconfig.GetPositiveIntDefault(githubMaxBodyConfig, defaultMaxAuthBodyBytes))
+}
+
+func githubMaxVerifyResponseBytes() int64 {
+	return int64(brconfig.GetPositiveIntDefault(githubMaxVerifyRespConfig, defaultMaxVerifyResponseBytes))
+}
+
 // GatewaySecretOnlyHandler authenticates the gateway to the router without
 // forwarding any user identity headers and caps the request body to
 // auth.email_otp.max_body_bytes.
@@ -143,21 +155,57 @@ func (f *Forwarder) CompatibilityHandler() gin.HandlerFunc {
 	}
 }
 
-// EmailOTPVerifyHandler forwards email OTP verification to the router using
-// gateway secret authentication only, then mints a session JWT on 200 responses
-// for active users. Fails closed with 503 before calling the router when JWT
-// signing is unconfigured so OTPs are never consumed without issuing a token.
-func (f *Forwarder) EmailOTPVerifyHandler(
-	configured func() bool,
-	mint func(userID int64, email, name string) (string, time.Time, error),
-) gin.HandlerFunc {
+// SessionTokenExchangeOptions configures a gateway-secret-authenticated auth
+// exchange route that mints an HS256 session JWT on 200 responses for active users.
+type SessionTokenExchangeOptions struct {
+	Enabled             func() bool
+	Configured          func() bool
+	Mint                func(userID int64, email, name string) (string, time.Time, error)
+	MaxBodyBytes        func() int64
+	MaxResponseBytes    func() int64
+	TargetPath          string
+	DisabledMessage     string
+	UnconfiguredMessage string
+}
+
+// SessionTokenExchangeHandler forwards an auth exchange request using gateway
+// secret authentication only (stripping Authorization and X-User-* headers),
+// then mints a session JWT on 200 responses for active users. Fails closed with
+// 503 before calling the router when disabled or when JWT signing is unconfigured.
+func (f *Forwarder) SessionTokenExchangeHandler(opts SessionTokenExchangeOptions) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if configured == nil || mint == nil || !configured() {
-			brerr.RespondError(c, brerr.New(brerr.ErrServiceUnavailable, "email authentication is not configured"))
+		if opts.Enabled != nil && !opts.Enabled() {
+			msg := opts.DisabledMessage
+			if msg == "" {
+				msg = "authentication is disabled"
+			}
+			middlewares.MarkExpectedServiceUnavailable(c)
+			brerr.RespondError(c, brerr.New(brerr.ErrServiceUnavailable, msg))
+			return
+		}
+		if opts.Configured == nil || opts.Mint == nil || !opts.Configured() {
+			msg := opts.UnconfiguredMessage
+			if msg == "" {
+				msg = "authentication is not configured"
+			}
+			brerr.RespondError(c, brerr.New(brerr.ErrServiceUnavailable, msg))
 			return
 		}
 
-		reqBody, appErr := readCappedRequestBody(c, emailOTPMaxBodyBytes())
+		maxBodyBytes := int64(defaultMaxAuthBodyBytes)
+		if opts.MaxBodyBytes != nil {
+			if v := opts.MaxBodyBytes(); v > 0 {
+				maxBodyBytes = v
+			}
+		}
+		maxRespBytes := int64(defaultMaxVerifyResponseBytes)
+		if opts.MaxResponseBytes != nil {
+			if v := opts.MaxResponseBytes(); v > 0 {
+				maxRespBytes = v
+			}
+		}
+
+		reqBody, appErr := readCappedRequestBody(c, maxBodyBytes)
 		if appErr.Code != "" {
 			brerr.RespondError(c, appErr)
 			return
@@ -167,7 +215,7 @@ func (f *Forwarder) EmailOTPVerifyHandler(
 		if len(reqBody) > 0 {
 			bodyReader = bytes.NewReader(reqBody)
 		}
-		req, appErr := buildDownstreamRequest(c, bodyReader, false, true)
+		req, appErr := buildDownstreamRequestWithPath(c, opts.TargetPath, bodyReader, false, true)
 		if appErr.Code != "" {
 			brerr.RespondError(c, appErr)
 			return
@@ -189,8 +237,50 @@ func (f *Forwarder) EmailOTPVerifyHandler(
 			return
 		}
 
-		writeEmailOTPVerifyResponse(c, resp, mint)
+		writeSessionTokenExchangeResponse(c, resp, maxRespBytes, opts.Mint)
 	}
+}
+
+// EmailOTPVerifyHandler forwards email OTP verification to the router using
+// gateway secret authentication only, then mints a session JWT on 200 responses
+// for active users. Fails closed with 503 before calling the router when JWT
+// signing is unconfigured so OTPs are never consumed without issuing a token.
+func (f *Forwarder) EmailOTPVerifyHandler(
+	configured func() bool,
+	mint func(userID int64, email, name string) (string, time.Time, error),
+) gin.HandlerFunc {
+	return f.SessionTokenExchangeHandler(SessionTokenExchangeOptions{
+		Configured:          configured,
+		Mint:                mint,
+		MaxBodyBytes:        emailOTPMaxBodyBytes,
+		MaxResponseBytes:    emailOTPMaxVerifyResponseBytes,
+		UnconfiguredMessage: "email authentication is not configured",
+	})
+}
+
+// GitHubExchangeHandler forwards POST /api/v1/auth/github/exchange to the
+// router's POST /api/v1/auth/github/login using gateway secret authentication
+// only, then mints a session JWT on 200 responses for active users. Fails
+// closed with 503 before calling the router when GitHub auth is disabled or
+// JWT signing is unconfigured.
+func (f *Forwarder) GitHubExchangeHandler(
+	enabled func() bool,
+	configured func() bool,
+	mint func(userID int64, email, name string) (string, time.Time, error),
+) gin.HandlerFunc {
+	if enabled == nil {
+		enabled = func() bool { return false }
+	}
+	return f.SessionTokenExchangeHandler(SessionTokenExchangeOptions{
+		Enabled:             enabled,
+		Configured:          configured,
+		Mint:                mint,
+		MaxBodyBytes:        githubMaxBodyBytes,
+		MaxResponseBytes:    githubMaxVerifyResponseBytes,
+		TargetPath:          githubLoginTargetPath,
+		DisabledMessage:     "github authentication is disabled",
+		UnconfiguredMessage: "github authentication is not configured",
+	})
 }
 
 func (f *Forwarder) handler(authenticateGateway, forwardIdentity bool, maxBodyBytes int64) gin.HandlerFunc {
@@ -245,14 +335,30 @@ func (f *Forwarder) handler(authenticateGateway, forwardIdentity bool, maxBodyBy
 }
 
 func buildDownstreamRequest(c *gin.Context, body io.Reader, preserveAuth, authenticateGateway bool) (*http.Request, brerr.AppError) {
+	return buildDownstreamRequestWithPath(c, "", body, preserveAuth, authenticateGateway)
+}
+
+func buildDownstreamRequestWithPath(c *gin.Context, targetPath string, body io.Reader, preserveAuth, authenticateGateway bool) (*http.Request, brerr.AppError) {
 	baseURL := downstreamBaseURL()
 	if baseURL == "" {
 		return nil, brerr.New(brerr.ErrInternalServer, "missing DOWNSTREAM_BASE_URL")
 	}
 
-	targetURL := baseURL + c.Request.URL.Path
-	if raw := c.Request.URL.RawQuery; raw != "" {
-		targetURL += "?" + raw
+	var targetURL string
+	if targetPath != "" {
+		if strings.ContainsAny(targetPath, "?#") || strings.IndexFunc(targetPath, unicode.IsSpace) >= 0 {
+			return nil, brerr.New(brerr.ErrInternalServer, "invalid downstream target path")
+		}
+		path := targetPath
+		if !strings.HasPrefix(path, "/") {
+			path = "/" + path
+		}
+		targetURL = baseURL + path
+	} else {
+		targetURL = baseURL + c.Request.URL.Path
+		if raw := c.Request.URL.RawQuery; raw != "" {
+			targetURL += "?" + raw
+		}
 	}
 
 	req, err := http.NewRequestWithContext(c.Request.Context(), c.Request.Method, targetURL, body)
@@ -294,7 +400,7 @@ func readCappedRequestBody(c *gin.Context, maxBytes int64) ([]byte, brerr.AppErr
 	return data, brerr.AppError{}
 }
 
-type verifiedOTPResponse struct {
+type verifiedAuthResponse struct {
 	payload map[string]any
 	data    map[string]any
 	userID  int64
@@ -302,27 +408,27 @@ type verifiedOTPResponse struct {
 	name    string
 }
 
-func writeEmailOTPVerifyResponse(
+func writeSessionTokenExchangeResponse(
 	c *gin.Context,
 	resp *http.Response,
+	maxRespBytes int64,
 	mint func(userID int64, email, name string) (string, time.Time, error),
 ) {
-	maxRespBytes := emailOTPMaxVerifyResponseBytes()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
 	if err != nil {
-		logger.Warnf("[proxy] failed reading downstream email OTP verify response: %v", err)
+		logger.Warnf("[proxy] failed reading downstream auth exchange response: %v", err)
 		brerr.RespondError(c, brerr.New(brerr.ErrExternalAPI, "invalid downstream auth response"))
 		return
 	}
 	if int64(len(raw)) > maxRespBytes {
-		logger.Warnf("[proxy] downstream email OTP verify response exceeded %d bytes", maxRespBytes)
+		logger.Warnf("[proxy] downstream auth exchange response exceeded %d bytes", maxRespBytes)
 		brerr.RespondError(c, brerr.New(brerr.ErrExternalAPI, "invalid downstream auth response"))
 		return
 	}
 
-	parsed, err := parseVerifiedOTPResponse(raw)
+	parsed, err := parseVerifiedAuthResponse(raw)
 	if err != nil {
-		logger.Warnf("[proxy] rejected downstream email OTP verify response: %v", err)
+		logger.Warnf("[proxy] rejected downstream auth exchange response: %v", err)
 		brerr.RespondError(c, brerr.New(brerr.ErrExternalAPI, "invalid downstream auth response"))
 		return
 	}
@@ -347,59 +453,59 @@ func writeEmailOTPVerifyResponse(
 	c.Data(http.StatusOK, jsonContentType, encoded)
 }
 
-func parseVerifiedOTPResponse(raw []byte) (verifiedOTPResponse, error) {
+func parseVerifiedAuthResponse(raw []byte) (verifiedAuthResponse, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 
 	var payload map[string]any
 	if err := dec.Decode(&payload); err != nil {
-		return verifiedOTPResponse{}, errors.New("response body is not valid JSON")
+		return verifiedAuthResponse{}, errors.New("response body is not valid JSON")
 	}
 	if err := dec.Decode(&struct{}{}); err != io.EOF {
-		return verifiedOTPResponse{}, errors.New("trailing content after JSON object")
+		return verifiedAuthResponse{}, errors.New("trailing content after JSON object")
 	}
 
 	success, ok := payload[jsonKeySuccess].(bool)
 	if !ok || !success {
-		return verifiedOTPResponse{}, errors.New("missing or false success field")
+		return verifiedAuthResponse{}, errors.New("missing or false success field")
 	}
 	data, ok := payload[jsonKeyData].(map[string]any)
 	if !ok {
-		return verifiedOTPResponse{}, errors.New("missing or invalid data object")
+		return verifiedAuthResponse{}, errors.New("missing or invalid data object")
 	}
 	user, ok := data[jsonKeyUser].(map[string]any)
 	if !ok {
-		return verifiedOTPResponse{}, errors.New("missing or invalid user object")
+		return verifiedAuthResponse{}, errors.New("missing or invalid user object")
 	}
 
 	idNum, ok := user[jsonKeyID].(json.Number)
 	if !ok {
-		return verifiedOTPResponse{}, errors.New("missing or non-numeric user.id")
+		return verifiedAuthResponse{}, errors.New("missing or non-numeric user.id")
 	}
 	userID, err := idNum.Int64()
 	if err != nil || userID <= 0 {
-		return verifiedOTPResponse{}, errors.New("invalid or non-positive user.id")
+		return verifiedAuthResponse{}, errors.New("invalid or non-positive user.id")
 	}
 
 	status, ok := user[jsonKeyStatus].(string)
 	if !ok || status != activeUserStatus {
-		return verifiedOTPResponse{}, errors.New("user.status is not active")
+		return verifiedAuthResponse{}, errors.New("user.status is not active")
 	}
 	email, ok := user[jsonKeyEmail].(string)
 	if !ok || strings.TrimSpace(email) == "" {
-		return verifiedOTPResponse{}, errors.New("missing or blank user.email")
+		return verifiedAuthResponse{}, errors.New("missing or blank user.email")
 	}
 
 	var name string
 	if rawName, exists := user[jsonKeyName]; exists && rawName != nil {
 		s, ok := rawName.(string)
 		if !ok {
-			return verifiedOTPResponse{}, errors.New("non-string user.name")
+			return verifiedAuthResponse{}, errors.New("non-string user.name")
 		}
 		name = s
 	}
 
-	return verifiedOTPResponse{
+	return verifiedAuthResponse{
 		payload: payload,
 		data:    data,
 		userID:  userID,

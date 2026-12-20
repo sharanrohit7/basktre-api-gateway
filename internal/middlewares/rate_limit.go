@@ -32,6 +32,10 @@ const (
 	defaultEmailOTPSendBurst       = 5
 	defaultEmailOTPVerifyPerMinute = 20
 	defaultEmailOTPVerifyBurst     = 10
+
+	githubAuthRateLimitConfigKey   = "auth.github"
+	defaultGitHubExchangePerMinute = 10
+	defaultGitHubExchangeBurst     = 5
 )
 
 var (
@@ -72,6 +76,13 @@ func EmailOTPSendRateLimitMiddleware() gin.HandlerFunc {
 func EmailOTPVerifyRateLimitMiddleware() gin.HandlerFunc {
 	perMinute := config.GetPositiveIntDefault(emailOTPRateLimitConfigKey+".verify_per_minute", defaultEmailOTPVerifyPerMinute)
 	burst := config.GetPositiveIntDefault(emailOTPRateLimitConfigKey+".verify_burst", defaultEmailOTPVerifyBurst)
+	return routeRateLimitMiddleware(perMinute, burst)
+}
+
+// GitHubExchangeRateLimitMiddleware applies per-IP limits to POST /api/v1/auth/github/exchange.
+func GitHubExchangeRateLimitMiddleware() gin.HandlerFunc {
+	perMinute := config.GetPositiveIntDefault(githubAuthRateLimitConfigKey+".exchange_per_minute", defaultGitHubExchangePerMinute)
+	burst := config.GetPositiveIntDefault(githubAuthRateLimitConfigKey+".exchange_burst", defaultGitHubExchangeBurst)
 	return routeRateLimitMiddleware(perMinute, burst)
 }
 

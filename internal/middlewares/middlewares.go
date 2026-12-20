@@ -34,11 +34,22 @@ func RequestIDMiddleware() gin.HandlerFunc {
 	}
 }
 
+const contextExpectedServiceUnavailable = "expected_service_unavailable"
+
+// MarkExpectedServiceUnavailable marks an intentional feature-disabled 503
+// response so ErrorReporterMiddleware skips alerting and error reporting.
+func MarkExpectedServiceUnavailable(c *gin.Context) {
+	c.Set(contextExpectedServiceUnavailable, true)
+}
+
 func ErrorReporterMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		c.Next()
 		status := c.Writer.Status()
 		if status < 500 {
+			return
+		}
+		if status == http.StatusServiceUnavailable && c.GetBool(contextExpectedServiceUnavailable) {
 			return
 		}
 		requestID := c.GetString("request_id")
