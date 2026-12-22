@@ -42,7 +42,7 @@ func TestPayloadLoggingIsClassifiedForEveryRoute(t *testing.T) {
 		"/api/v1/waitlist":                                   true,
 		"/v1/chat/completions":                               true,
 		"/v1/models":                                         true,
-		"/v1/models/:id":                                     true,
+		"/v1/models/*id":                                     true,
 		"/v1/messages":                                       true,
 		"/v1/messages/count_tokens":                          true,
 		"/v1/responses":                                      true,
@@ -50,7 +50,7 @@ func TestPayloadLoggingIsClassifiedForEveryRoute(t *testing.T) {
 		"/api/v1/dashboard/workspace/:id/usage/daily":        true,
 		"/api/v1/dashboard/workspace/:id/usage/by-key":       true,
 		"/api/v1/dashboard/workspace/:id/transactions":       true,
-		"/api/v1/workspace/:id/fallbacks/:primary_model_tag": true,
+		"/api/v1/workspace/:id/fallbacks/*primary_model_tag": true,
 	}
 	for _, rt := range engine.Routes() {
 		if got, want := middlewares.IsSensitiveRoute(rt.Path), !loggable[rt.Path]; got != want {
