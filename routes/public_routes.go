@@ -46,7 +46,8 @@ func PublicRoutes(engine *gin.Engine) {
 			githubAuth.POST("/exchange", middlewares.GitHubExchangeRateLimitMiddleware(), fwd.GitHubExchangeHandler(middlewares.GitHubAuthEnabled, middlewares.SessionJWTConfigured, middlewares.MintSessionJWT))
 		}
 
-		workspaces := api.Group("/workspace", middlewares.AuthMiddleware())
+		workspaceAuth := middlewares.AuthMiddleware()
+		workspaces := api.Group("/workspace", workspaceAuth)
 		{
 			workspaces.POST("", fwd.GatewayAuthHandler())
 			workspaces.GET("/user/:user_id", fwd.GatewayAuthHandler())
@@ -70,9 +71,17 @@ func PublicRoutes(engine *gin.Engine) {
 			workspaces.GET("/:id/navigation", fwd.GatewayAuthHandler())
 
 			workspaces.GET("/:id/fallbacks", fwd.GatewayAuthHandler())
-			workspaces.PUT("/:id/fallbacks/:primary_model_tag", fwd.GatewayAuthHandler())
-			workspaces.DELETE("/:id/fallbacks/:primary_model_tag", fwd.GatewayAuthHandler())
 		}
+
+		// Model tags can contain slashes (novita/qwen/qwen4-max), so the tag is
+		// the rest of the path. Registered outside the group so that the path
+		// guard runs before authentication, as gin's own redirects do.
+		api.PUT("/workspace/:id/fallbacks/*primary_model_tag", modelTagPath("primary_model_tag"), workspaceAuth, fwd.GatewayAuthHandler())
+		api.DELETE("/workspace/:id/fallbacks/*primary_model_tag", modelTagPath("primary_model_tag"), workspaceAuth, fwd.GatewayAuthHandler())
+		// Without a tag these stay 405. With no route here, gin would redirect
+		// to "/fallbacks/", which the guard redirects back: a loop.
+		api.PUT("/workspace/:id/fallbacks", fallbackTagRequired)
+		api.DELETE("/workspace/:id/fallbacks", fallbackTagRequired)
 
 		wallet := api.Group("/wallet", middlewares.AuthMiddleware())
 		{
@@ -120,9 +129,9 @@ func PublicRoutes(engine *gin.Engine) {
 		// POST /v1/chat/completions — OpenAI Chat Completions (always SSE)
 		v1.POST("/chat/completions", fwd.CompatibilityHandler())
 
-		// GET /v1/models and GET /v1/models/:id — OpenAI-compatible model catalog
+		// GET /v1/models and GET /v1/models/*id — OpenAI-compatible model catalog
 		v1.GET("/models", fwd.CompatibilityHandler())
-		v1.GET("/models/:id", fwd.CompatibilityHandler())
+		v1.GET("/models/*id", modelTagPath("id"), fwd.CompatibilityHandler())
 
 		// POST /v1/messages and /v1/messages/count_tokens — Anthropic Messages API
 		v1.POST("/messages", fwd.CompatibilityHandler())
